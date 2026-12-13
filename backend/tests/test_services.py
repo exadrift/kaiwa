@@ -1,0 +1,131 @@
+"""Tests for the services factory."""
+
+import base64
+
+import pytest
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
+
+from backend.config import Settings
+from backend.services import SERVICE_REGISTRY, build_services, to_realtime_url
+from backend.tts import KaiwaTTSService
+from backend.voices import list_voices
+
+
+def test_build_services_defaults():
+    stt, llm, tts = build_services(Settings())
+    assert isinstance(stt, OpenAISTTService)
+    assert isinstance(llm, OpenAILLMService)
+    assert isinstance(tts, OpenAITTSService)
+
+
+def test_build_services_realtime_stt():
+    settings = Settings(stt_module="openai_realtime", tts_module="openai_realtime")
+    stt, llm, tts = build_services(settings)
+    assert isinstance(stt, OpenAIRealtimeSTTService)
+    assert isinstance(llm, OpenAILLMService)
+    assert isinstance(tts, OpenAIRealtimeTTSService)
+
+
+def test_build_services_dotted_path():
+    settings = Settings(stt_module="pipecat.services.openai.stt.OpenAISTTService")
+    stt, _, _ = build_services(settings)
+    assert isinstance(stt, OpenAISTTService)
+
+
+def test_build_services_voice_ref_tts():
+    settings = Settings(tts_module="openai_voice_ref")
+    voice = list_voices()[0]  # first bundled catalog voice
+    _stt, _llm, tts = build_services(settings, voice_ref=voice.path)
+    assert isinstance(tts, KaiwaTTSService)
+    expected = base64.b64encode(voice.path.read_bytes()).decode("ascii")
+    assert tts._speaker_ref_b64 == expected
+
+
+def test_build_services_voice_ref_unpinned_without_ref():
+    settings = Settings(tts_module="openai_voice_ref")
+    _stt, _llm, tts = build_services(settings)
+    assert isinstance(tts, KaiwaTTSService)
+    # No voice_ref and no TTS_VOICE_REF: the service runs unpinned.
+    assert tts._speaker_ref_b64 is None
+
+
+def test_build_services_voice_ref_overrides_settings(tmp_path):
+    ref = tmp_path / "voice.wav"
+    ref.write_bytes(b"RIFFfake-wav-data")
+    settings = Settings(tts_module="openai_voice_ref", tts_voice_ref="/nonexistent/settings.wav")
+    _stt, _llm, tts = build_services(settings, voice_ref=ref)
+    assert isinstance(tts, KaiwaTTSService)
+    expected = base64.b64encode(b"RIFFfake-wav-data").decode("ascii")
+    assert tts._speaker_ref_b64 == expected
+
+
+def test_build_services_voice_ref_ignored_for_plain_openai(tmp_path):
+    ref = tmp_path / "voice.wav"
+    ref.write_bytes(b"RIFFfake-wav-data")
+    settings = Settings(tts_module="openai", tts_voice_ref=str(ref))
+    _stt, _llm, tts = build_services(settings, voice_ref=ref)
+    # Plain OpenAITTSService does not accept voice_ref; it must be ignored.
+    assert type(tts) is OpenAITTSService
+
+
+def test_build_services_voice_ref_override(tmp_path):
+    ref = tmp_path / "voice.wav"
+    ref.write_bytes(b"RIFFfake-wav-data")
+    settings = Settings(tts_module="openai_voice_ref", tts_voice_ref=str(ref))
+    _stt, _llm, tts = build_services(settings)
+    assert isinstance(tts, KaiwaTTSService)
+    expected = base64.b64encode(b"RIFFfake-wav-data").decode("ascii")
+    assert tts._speaker_ref_b64 == expected
+
+
+def test_build_services_tts_speed_kaiwa_stretches_audio():
+    settings = Settings(tts_module="openai_voice_ref")
+    _stt, _llm, tts = build_services(settings, tts_speed=1.4)
+    assert isinstance(tts, KaiwaTTSService)
+    # The Qwen3-TTS backend has no native speed parameter: the service must
+    # time-stretch the audio instead of sending ``speed`` in the request body.
+    assert tts._speed == pytest.approx(1.4)
+
+
+def test_build_services_tts_speed_default_is_identity():
+    _stt, _llm, tts = build_services(Settings(tts_module="openai_voice_ref"))
+    assert isinstance(tts, KaiwaTTSService)
+    assert tts._speed == pytest.approx(1.0)
+
+
+def test_build_services_tts_speed_plain_openai_is_native():
+    _stt, _llm, tts = build_services(Settings(), tts_speed=1.25)
+    assert isinstance(tts, OpenAITTSService)
+    # Plain OpenAI-compatible TTS supports speed natively in the request body.
+    assert tts._settings.speed == pytest.approx(1.25)
+
+
+def test_unknown_module_raises():
+    settings = Settings(llm_module="nope")
+    with pytest.raises(ValueError, match="Unknown LLM module"):
+        build_services(settings)
+
+
+def test_unimportable_dotted_path_raises():
+    settings = Settings(tts_module="does.not.Exist")
+    with pytest.raises(ValueError, match="Cannot import service"):
+        build_services(settings)
+
+
+def test_registry_covers_all_stages():
+    assert set(SERVICE_REGISTRY) == {"stt", "llm", "tts"}
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("http://localhost:8000/v1", "ws://localhost:8000/v1/realtime"),
+        ("https://api.openai.com/v1", "wss://api.openai.com/v1/realtime"),
+        ("http://localhost:8000/v1/", "ws://localhost:8000/v1/realtime"),
+        ("ws://localhost:8000/v1/realtime", "ws://localhost:8000/v1/realtime"),
+    ],
+)
+def test_to_realtime_url(base_url, expected):
+    assert to_realtime_url(base_url) == expected

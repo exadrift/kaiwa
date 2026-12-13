@@ -1,0 +1,14 @@
+version: '3'
+
+tasks:
+  start:
+    desc: Start the backend server
+    cmds:
+      - uv run backend
+  port-forward:
+    desc: >-
+      Port-forward the llama-swap model server to localhost:8711 (the backend's
+      OPENAI_BASE_URL). Run this alongside `start` in a separate terminal, or
+      STT/LLM/TTS requests will fail to connect.
+    cmds:
+      - kubectl port-forward -n llama-swap svc/llama-swap 8711:8080

@@ -1,0 +1,870 @@
+<script>
+  import { onDestroy } from 'svelte';
+
+  let microphones = $state([]);
+  let speakers = $state([]);
+  let voices = $state([]);
+  let selectedMic = $state('');
+  let selectedSpeaker = $state('');
+  let selectedVoice = $state('');
+  // Speed slider position: -50..+50 with 0 = the default 1.0x speed, so the
+  // thumb starts in the center of the track. Logarithmic mapping keeps equal
+  // thumb movement equal relative change: each unit is ~1.4%, the left end is
+  // 0.5x (slower) and the right end 2x (faster), mirrored around 1x.
+  let speedStep = $state(0);
+  const speechRate = $derived(Math.pow(2, Number(speedStep) / 50));
+  let connected = $state(false);
+  let starting = $state(false);
+  let status = $state('Requesting microphone permission…');
+  let error = $state('');
+
+  // Theme: dark by default; the toggle in the page header switches to light
+  // and the choice is persisted in localStorage.
+  const THEME_KEY = 'kaiwa-theme';
+  let theme = $state('dark');
+
+  // Backend readiness (GET /readyz): the model server loads each model on
+  // first use (~30 s cold), so poll until every pipeline stage can serve
+  // requests. The Start button stays disabled until the pipeline is fully
+  // warm; once ready the backend latches (it stops probing the models for
+  // good), so the slower poll that follows is a cheap cache read that only
+  // notices backend restarts.
+  let readiness = $state(null);
+  let readinessTimer = null;
+  const READINESS_POLL_MS = 2500;
+  const READINESS_IDLE_POLL_MS = 15000;
+  const READINESS_FETCH_TIMEOUT_MS = 5000;
+  const STAGES = ['stt', 'llm', 'tts'];
+
+  // Context meter (GET /context): while a session is connected, poll how
+  // full its LLM context is. The bar measures the history against the
+  // threshold at which the backend summarizes the oldest turns away, so it
+  // fills during the conversation and drops back down at ~100%.
+  let contextUsage = $state(null);
+  let contextTimer = null;
+  /** pc_id of the connected session (from the SDP answer); null when idle. */
+  let activePcId = null;
+  const CONTEXT_POLL_MS = 3000;
+  const CONTEXT_FETCH_TIMEOUT_MS = 5000;
+
+  /** Bar fill 0–100: the history size relative to the summarization point. */
+  const contextPercent = $derived.by(() => {
+    const fraction = contextUsage?.fraction;
+    if (typeof fraction !== 'number') return 0;
+    return Math.min(100, Math.max(0, Math.round(fraction * 100)));
+  });
+
+  const backendStatus = $derived.by(() => {
+    if (readiness === null) return { kind: 'unknown', label: 'Checking backend…', hint: '' };
+    if (readiness.error) return { kind: 'bad', label: 'Backend unreachable', hint: readiness.error };
+    if (readiness.ready) return { kind: 'ok', label: 'All models ready', hint: '' };
+    if (readiness.checking) {
+      return {
+        kind: 'wait',
+        label: 'Warming up models…',
+        hint: 'The model server loads each model on first use — this can take ~30 s.',
+      };
+    }
+    return {
+      kind: 'bad',
+      label: 'Model server not ready',
+      hint: 'One or more pipeline stages failed their readiness probe.',
+    };
+  });
+
+  // Start is allowed only once the readiness probe says every stage is warm
+  // and at least one microphone is available.
+  const canStart = $derived(readiness?.ready === true && microphones.length > 0);
+
+  /** Why the Start button is disabled; empty when it is actionable. */
+  const startHint = $derived.by(() => {
+    if (connected) return '';
+    if (readiness === null) return 'Checking backend readiness…';
+    if (readiness.error) {
+      return `Backend unreachable — cannot verify the models: ${readiness.error}`;
+    }
+    if (!readiness.ready) {
+      return readiness.checking
+        ? 'Waiting for the STT/LLM/TTS models to warm up…'
+        : 'Model server not ready — see the stage chips above.';
+    }
+    if (microphones.length === 0) return 'No microphone detected.';
+    return '';
+  });
+
+  /** @type {HTMLAudioElement | undefined} */
+  let remoteAudio = $state(undefined);
+
+  /** @type {RTCPeerConnection | null} */
+  let pc = null;
+  /** @type {MediaStream | null} */
+  let localStream = null;
+
+  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:7860';
+
+  async function refreshDevices() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    microphones = devices
+      .filter((d) => d.kind === 'audioinput')
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Microphone ${i + 1}` }));
+    speakers = devices
+      .filter((d) => d.kind === 'audiooutput')
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Speaker ${i + 1}` }));
+
+    if (microphones.length > 0 && !microphones.some((m) => m.deviceId === selectedMic)) {
+      selectedMic = microphones[0].deviceId;
+    }
+    if (speakers.length > 0 && !speakers.some((s) => s.deviceId === selectedSpeaker)) {
+      selectedSpeaker = speakers[0].deviceId;
+    }
+  }
+
+  async function loadVoices() {
+    try {
+      const response = await fetch(`${BACKEND_URL}/voices`);
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      voices = data.voices ?? [];
+      // Always keep a valid selection: prefer the current one if the backend
+      // still offers it, otherwise default to the first voice in the list.
+      if (!voices.some((v) => v.id === selectedVoice)) {
+        selectedVoice = data.default_voice ?? voices[0]?.id ?? '';
+      }
+    } catch (err) {
+      // Voice selection is optional — the backend falls back to its default
+      // voice when the offer carries none.
+      console.warn(`Could not load voices: ${err.message}`);
+    }
+  }
+
+  async function pollReadiness() {
+    let nextDelay = READINESS_POLL_MS;
+    try {
+      const response = await fetch(`${BACKEND_URL}/readyz`, {
+        signal: AbortSignal.timeout(READINESS_FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      readiness = await response.json();
+      if (readiness.ready) {
+        // Ready: slow the poll down, but keep it running — the backend has
+        // latched and no longer probes the models, so these are cheap cache
+        // reads that still notice a backend restart.
+        nextDelay = READINESS_IDLE_POLL_MS;
+      }
+    } catch (err) {
+      // Keep polling: the backend may become reachable later (e.g. the
+      // kubectl port-forward restarts), and the fetch timeout keeps a hung
+      // connection from stalling the loop.
+      readiness = { ready: false, checking: false, error: err.message, stages: {} };
+    }
+    readinessTimer = setTimeout(pollReadiness, nextDelay);
+  }
+
+  function startContextPolling() {
+    stopContextPolling();
+    contextUsage = null;
+    if (activePcId !== null) pollContext();
+  }
+
+  function stopContextPolling() {
+    if (contextTimer !== null) {
+      clearTimeout(contextTimer);
+      contextTimer = null;
+    }
+  }
+
+  async function pollContext() {
+    if (!connected || activePcId === null) return;
+    try {
+      const response = await fetch(
+        `${BACKEND_URL}/context?pc_id=${encodeURIComponent(activePcId)}`,
+        { signal: AbortSignal.timeout(CONTEXT_FETCH_TIMEOUT_MS) },
+      );
+      if (response.status === 404) {
+        // The backend session is gone; the peer connection will follow.
+        contextUsage = null;
+        return;
+      }
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      contextUsage = await response.json();
+    } catch {
+      // Transient failure: keep the last reading and retry next tick.
+    }
+    contextTimer = setTimeout(pollContext, CONTEXT_POLL_MS);
+  }
+
+  /** Human-readable token count for the meter caption. */
+  function formatTokens(n) {
+    if (typeof n !== 'number') return '?';
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+  }
+
+  onDestroy(() => {
+    if (readinessTimer !== null) clearTimeout(readinessTimer);
+    stopContextPolling();
+  });
+
+  function stageTitle(stage) {
+    const s = readiness?.stages?.[stage];
+    const name = stage.toUpperCase();
+    if (!s || s.ok === null || s.ok === undefined) {
+      return readiness?.checking ? `${name}: checking…` : `${name}: not checked yet`;
+    }
+    if (s.ok) return `${name}: ok (${s.latency_ms} ms)`;
+    return `${name}: ${s.error ?? 'failed'}`;
+  }
+
+  // The <html data-theme> attribute drives the palette; mirror it from state so
+  // the toggle icon and the CSS can never drift apart (e.g. after HMR reloads).
+  $effect(() => {
+    document.documentElement.dataset.theme = theme;
+  });
+
+  /** Switch between the dark (default) and light themes. */
+  function toggleTheme() {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Storage can be unavailable (e.g. private mode); the theme still applies.
+    }
+  }
+
+  /** Restore the saved theme; dark is the default when nothing is stored. */
+  function initTheme() {
+    let saved = null;
+    try {
+      saved = localStorage.getItem(THEME_KEY);
+    } catch {
+      // Ignore unreadable storage.
+    }
+    theme = saved === 'light' ? 'light' : 'dark';
+    // Set the attribute before first mount so there is no flash of the other palette.
+    document.documentElement.dataset.theme = theme;
+  }
+
+  // Persisted UI settings: microphone, speaker, voice, and speech speed are
+  // stored in localStorage on change and restored on load, so the panel comes
+  // back the way the user left it. The theme keeps its own key (above) so it
+  // can be applied before first paint.
+  const SETTINGS_KEY = 'kaiwa-settings';
+  /** True once stored settings have been read; guards against saving defaults over them. */
+  let settingsRestored = false;
+
+  /** Restore persisted settings; anything missing or invalid keeps its default. */
+  function loadSettings() {
+    let saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null');
+    } catch {
+      // Ignore unreadable or corrupt storage.
+    }
+    settingsRestored = true;
+    if (!saved || typeof saved !== 'object') return;
+    if (typeof saved.mic === 'string' && saved.mic !== '') selectedMic = saved.mic;
+    if (typeof saved.speaker === 'string' && saved.speaker !== '') selectedSpeaker = saved.speaker;
+    if (typeof saved.voice === 'string' && saved.voice !== '') selectedVoice = saved.voice;
+    const step = Number(saved.speedStep);
+    if (Number.isFinite(step)) {
+      speedStep = Math.min(50, Math.max(-50, Math.round(step)));
+    }
+  }
+
+  /** Write the current settings to storage (a no-op before restoration runs). */
+  function saveSettings() {
+    if (!settingsRestored) return;
+    try {
+      localStorage.setItem(
+        SETTINGS_KEY,
+        JSON.stringify({
+          mic: selectedMic,
+          speaker: selectedSpeaker,
+          voice: selectedVoice,
+          speedStep: Number(speedStep),
+        }),
+      );
+    } catch {
+      // Storage can be unavailable (e.g. private mode); settings just won't persist.
+    }
+  }
+
+  // Persist whenever any setting changes. The effect's first run happens
+  // after loadSettings() below, so saved values are never clobbered by the
+  // pre-enumeration defaults.
+  $effect(() => {
+    void selectedMic;
+    void selectedSpeaker;
+    void selectedVoice;
+    void speedStep;
+    saveSettings();
+  });
+
+  async function init() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      status = '';
+      error = 'Microphone access requires a secure context (HTTPS or localhost).';
+      return;
+    }
+    try {
+      // Prompt for permission up-front; device labels are only exposed after
+      // the user grants access.
+      const temp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      temp.getTracks().forEach((t) => t.stop());
+
+      await refreshDevices();
+      navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
+      await loadVoices();
+      status = 'Ready';
+    } catch (err) {
+      status = '';
+      error = `Microphone access is required: ${err.message}`;
+    }
+  }
+
+  initTheme();
+  loadSettings();
+  init();
+  pollReadiness();
+
+  // Route remote audio to the selected output device whenever it changes.
+  $effect(() => {
+    if (remoteAudio && selectedSpeaker) {
+      applySink();
+    }
+  });
+
+  async function applySink() {
+    if (remoteAudio && selectedSpeaker && typeof remoteAudio.setSinkId === 'function') {
+      try {
+        await remoteAudio.setSinkId(selectedSpeaker);
+      } catch {
+        // setSinkId is unsupported or failed; fall back to the default output.
+      }
+    }
+  }
+
+  function waitForIceGathering(connection) {
+    return new Promise((resolve) => {
+      if (connection.iceGatheringState === 'complete') {
+        resolve();
+        return;
+      }
+      connection.addEventListener('icegatheringstatechange', () => {
+        if (connection.iceGatheringState === 'complete') resolve();
+      });
+    });
+  }
+
+  async function start() {
+    if (connected || starting) return;
+    // Defense in depth: the button is disabled until the pipeline is warm,
+    // but guard here too so a stale UI can never open a cold session.
+    if (readiness?.ready !== true) {
+      error = 'Cannot start yet: the backend models are not fully warmed up.';
+      return;
+    }
+    starting = true;
+    error = '';
+    try {
+      status = 'Starting session…';
+      const audio = selectedMic ? { deviceId: { exact: selectedMic } } : true;
+      localStream = await navigator.mediaDevices.getUserMedia({ audio });
+
+      pc = new RTCPeerConnection();
+      for (const track of localStream.getTracks()) {
+        pc.addTrack(track, localStream);
+      }
+      pc.ontrack = (event) => {
+        if (remoteAudio) remoteAudio.srcObject = event.streams[0];
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc?.connectionState === 'failed') {
+          error = 'WebRTC connection failed.';
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc);
+
+      const response = await fetch(`${BACKEND_URL}/offer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: pc.localDescription.type,
+          voice: selectedVoice || undefined,
+          speed: speechRate,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(`offer request failed with status ${response.status}`);
+      }
+      const answer = await response.json();
+      await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
+
+      connected = true;
+      status = 'Connected';
+      // The SDP answer carries the peer connection id — the key the backend
+      // indexes sessions by, and what GET /context polls.
+      activePcId = answer.pc_id ?? null;
+      startContextPolling();
+    } catch (err) {
+      error = `Could not start session: ${err.message}`;
+      stop();
+    } finally {
+      starting = false;
+    }
+  }
+
+  function stop() {
+    if (pc) {
+      // Closing the peer connection ends the backend session (on_client_disconnected).
+      pc.close();
+      pc = null;
+    }
+    if (localStream) {
+      localStream.getTracks().forEach((t) => t.stop());
+      localStream = null;
+    }
+    if (remoteAudio) remoteAudio.srcObject = null;
+    connected = false;
+    stopContextPolling();
+    contextUsage = null;
+    activePcId = null;
+    if (!error) status = 'Ready';
+  }
+
+  function toggle() {
+    if (connected) {
+      stop();
+    } else {
+      start();
+    }
+  }
+</script>
+<main>
+  <header class="page-header">
+    <h1>Kaiwa</h1>
+    <button
+      type="button"
+      class="theme-toggle"
+      onclick={toggleTheme}
+      title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+      aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+    >
+      {#if theme === 'dark'}
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+      {:else}
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="4" />
+          <path
+            d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
+          />
+        </svg>
+      {/if}
+    </button>
+  </header>
+
+  <section class="panel">
+    <div class="readiness" title={backendStatus.hint || undefined}>
+      <span
+        class="dot"
+        class:ok={backendStatus.kind === 'ok'}
+        class:bad={backendStatus.kind === 'bad'}
+        class:wait={backendStatus.kind === 'wait'}
+      ></span>
+      <span class="readiness-label">Backend: {backendStatus.label}</span>
+      <span class="stages">
+        {#each STAGES as stage}
+          {@const s = readiness?.stages?.[stage]}
+          <span
+            class="stage"
+            class:ok={s?.ok === true}
+            class:bad={s?.ok === false}
+            title={stageTitle(stage)}
+          >{stage.toUpperCase()}</span>
+        {/each}
+      </span>
+    </div>
+
+    <label class="field">
+      <span>Microphone</span>
+      <select bind:value={selectedMic} disabled={connected}>
+        {#each microphones as mic (mic.deviceId)}
+          <option value={mic.deviceId}>{mic.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Speaker</span>
+      <select bind:value={selectedSpeaker} disabled={connected}>
+        {#each speakers as spk (spk.deviceId)}
+          <option value={spk.deviceId}>{spk.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    {#if voices.length > 0}
+      <label class="field">
+        <span>Voice</span>
+        <select bind:value={selectedVoice} disabled={connected}>
+          {#each voices as voice (voice.id)}
+            <option value={voice.id}>{voice.name}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+
+    <label class="field">
+      <span>Speed: {speechRate.toFixed(2)}×</span>
+      <input
+        type="range"
+        min="-50"
+        max="50"
+        step="1"
+        bind:value={speedStep}
+        disabled={connected}
+      />
+    </label>
+
+    <button
+      type="button"
+      onclick={toggle}
+      disabled={starting || (!connected && !canStart)}
+      title={startHint || undefined}
+    >
+      {starting ? 'Starting…' : connected ? 'Stop' : 'Start'}
+    </button>
+  </section>
+
+  <p class="status" class:error={Boolean(error)}>{error || status}</p>
+
+  {#if connected}
+    <div
+      class="context-meter"
+      title={contextUsage?.summarize_at_tokens != null
+        ? `The oldest turns are compressed into a single summary message once the history passes ${contextUsage.summarize_at_tokens} estimated tokens (pipecat heuristic: ~4 characters per token).`
+        : undefined}
+    >
+      <div
+        class="context-bar"
+        role="progressbar"
+        aria-label="Conversation context usage"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow={contextPercent}
+      >
+        <div
+          class="context-fill"
+          class:warn={contextPercent >= 75 && contextPercent < 95}
+          class:full={contextPercent >= 95}
+          style:width={`${contextPercent}%`}
+        ></div>
+      </div>
+      <span class="context-numbers">
+        {#if contextUsage?.summarize_at_tokens != null}
+          Context {contextPercent}% — {formatTokens(contextUsage.estimated_tokens)} /
+          {formatTokens(contextUsage.summarize_at_tokens)} tokens
+        {:else if contextUsage}
+          Context — {formatTokens(contextUsage.estimated_tokens)} tokens (summarization off)
+        {:else}
+          Context — measuring…
+        {/if}
+      </span>
+    </div>
+  {/if}
+
+  <audio bind:this={remoteAudio} autoplay></audio>
+</main>
+
+<style>
+  /* Theme variables. Dark is the default; the header toggle sets
+     data-theme="light" on <html> (persisted in localStorage) to override. */
+  :global(html) {
+    color-scheme: dark;
+    --bg: #0b0d12;
+    --panel: #1c222e;
+    --border: #333c4d;
+    --fg: #e6e9ef;
+    --fg-muted: #9aa3b2;
+    --fg-faint: #7c8494;
+    --control-bg: #151a25;
+    --control-border: #414b5e;
+    --accent: #3b82f6;
+    --accent-fg: #ffffff;
+    --btn-disabled-bg: #343d4f;
+    --btn-disabled-fg: #7c8494;
+    --ok: #22c55e;
+    --bad: #ef4444;
+    --wait: #f59e0b;
+    --dot-idle: #6b7280;
+    --chip-bg: #272e3d;
+    --chip-fg: #9aa3b2;
+    --chip-ok-bg: rgba(34, 197, 94, 0.16);
+    --chip-ok-fg: #4ade80;
+    --chip-bad-bg: rgba(239, 68, 68, 0.16);
+    --chip-bad-fg: #f87171;
+    --panel-shadow: 0 2px 16px rgba(0, 0, 0, 0.4);
+  }
+
+  :global(html[data-theme="light"]) {
+    color-scheme: light;
+    --bg: #ffffff;
+    --panel: #ffffff;
+    --border: #d0d4da;
+    --fg: #111827;
+    --fg-muted: #555;
+    --fg-faint: #6b7280;
+    --control-bg: #fff;
+    --control-border: #c4c9d0;
+    --accent: #2563eb;
+    --accent-fg: #fff;
+    --btn-disabled-bg: #9db6ee;
+    --btn-disabled-fg: #fff;
+    --ok: #16a34a;
+    --bad: #dc2626;
+    --wait: #d97706;
+    --dot-idle: #9ca3af;
+    --chip-bg: #eef0f3;
+    --chip-fg: #6b7280;
+    --chip-ok-bg: #dcfce7;
+    --chip-ok-fg: #15803d;
+    --chip-bad-bg: #fee2e2;
+    --chip-bad-fg: #b91c1c;
+    --panel-shadow: none;
+  }
+
+  main {
+    max-width: 26rem;
+    margin: 4rem auto;
+    padding: 0 1rem;
+  }
+
+  .page-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 1.5rem;
+  }
+
+  h1 {
+    font-size: 1.5rem;
+    margin: 0;
+  }
+
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    padding: 1.5rem;
+    border: 1px solid var(--border);
+    border-radius: 0.75rem;
+    background: var(--panel);
+    box-shadow: var(--panel-shadow);
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.9rem;
+  }
+
+  .field span {
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  select {
+    font-size: 1rem;
+    padding: 0.5rem;
+    border: 1px solid var(--control-border);
+    border-radius: 0.5rem;
+    background: var(--control-bg);
+    color: var(--fg);
+  }
+
+  /* Explicit option colors: the dropdown popup is painted by the browser,
+     and several of them (Chrome on Linux in particular) fill it with the
+     select's dark background while keeping the UA default near-black option
+     text — unreadable in dark mode. */
+  select option {
+    background: var(--panel);
+    color: var(--fg);
+  }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+  }
+
+  button {
+    font-size: 1rem;
+    font-weight: 600;
+    padding: 0.65rem 1rem;
+    border: none;
+    border-radius: 0.5rem;
+    background: var(--accent);
+    color: var(--accent-fg);
+    cursor: pointer;
+  }
+
+  button:disabled {
+    background: var(--btn-disabled-bg);
+    color: var(--btn-disabled-fg);
+    cursor: not-allowed;
+  }
+
+  .theme-toggle {
+    display: grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    padding: 0;
+    border: 1px solid var(--control-border);
+    border-radius: 0.5rem;
+    background: var(--control-bg);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+
+  .theme-toggle:hover {
+    color: var(--fg);
+    border-color: var(--fg-faint);
+  }
+
+  .readiness {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.85rem;
+    color: var(--fg-muted);
+  }
+
+  .dot {
+    flex: none;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 50%;
+    background: var(--dot-idle);
+  }
+
+  .dot.ok {
+    background: var(--ok);
+  }
+
+  .dot.bad {
+    background: var(--bad);
+  }
+
+  .dot.wait {
+    background: var(--wait);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  .readiness-label {
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  .stages {
+    margin-left: auto;
+    display: flex;
+    gap: 0.3rem;
+  }
+
+  .stage {
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.15rem 0.4rem;
+    border-radius: 0.4rem;
+    background: var(--chip-bg);
+    color: var(--chip-fg);
+  }
+
+  .stage.ok {
+    background: var(--chip-ok-bg);
+    color: var(--chip-ok-fg);
+  }
+
+  .stage.bad {
+    background: var(--chip-bad-bg);
+    color: var(--chip-bad-fg);
+  }
+
+  .status {
+    margin-top: 1rem;
+    font-size: 0.9rem;
+    color: var(--fg-muted);
+    min-height: 1.2em;
+  }
+
+  .status.error {
+    color: var(--bad);
+  }
+
+  .context-meter {
+    margin-top: 0.6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .context-bar {
+    height: 0.4rem;
+    border-radius: 999px;
+    background: var(--chip-bg);
+    overflow: hidden;
+  }
+
+  .context-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.4s ease;
+  }
+
+  .context-fill.warn {
+    background: var(--wait);
+  }
+
+  .context-fill.full {
+    background: var(--bad);
+  }
+
+  .context-numbers {
+    font-size: 0.75rem;
+    color: var(--fg-faint);
+  }
+</style>

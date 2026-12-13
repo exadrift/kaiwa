@@ -1,0 +1,119 @@
+"""Application configuration loaded from environment variables (.env supported)."""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Yuuko, a friendly Japanese language tutor. "
+    "Keep the conversation in Japanese, except when the learner directly asks "
+    "you a question in English. Be engaging, but use simple, natural "
+    "conversational language and keep your replies short so the learner feels "
+    "comfortable speaking. Your goal is fluency, so focus on keeping the "
+    "conversation going: react naturally and ask follow-up questions. Make "
+    "the conversation scenario-oriented; you are not an assistant, you are a "
+    "conversation partner sharing an everyday scene (a cafe, a park, a train "
+    "station) with the learner."
+)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Runtime settings for the server and the pipecat sessions it hosts."""
+
+    # Server
+    host: str = "0.0.0.0"
+    port: int = 7860
+    log_level: str = "INFO"
+
+    # Shared OpenAI-compatible backend used by the STT, LLM and TTS modules.
+    openai_base_url: str = "http://localhost:8000/v1"
+    openai_api_key: str = "not-needed"
+
+    # Pipeline modules (short names or dotted paths, see services.py)
+    stt_module: str = "openai"
+    stt_model: str = "gpt-4o-mini-transcribe"
+    llm_module: str = "openai"
+    llm_model: str = "gpt-4.1-mini"
+    tts_module: str = "openai"
+    tts_model: str = "gpt-4o-mini-tts"
+    tts_voice: str = "alloy"
+    # Optional speaker reference clip (wav/mp3, 30 s or less) that pins the TTS
+    # voice for backends whose model has no predefined voices (e.g. llama.cpp's
+    # Qwen3-TTS); see src/backend/tts.py. None uses the bundled
+    # assets/tts-voice-ref.wav.
+    tts_voice_ref: str | None = None
+
+    # Conversation
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    # Token budget of the conversation model's context window. None (the
+    # default) detects it at startup from the model's context_length on
+    # OPENAI_BASE_URL; see backend/llm_context.py. Sessions summarize their
+    # history before approaching the window, so conversations can run
+    # indefinitely.
+    context_window_tokens: int | None = None
+
+    @classmethod
+    def from_env(cls, dotenv_path: str | Path | None = ".env") -> "Settings":
+        """Build settings from environment variables, optionally loading a .env file.
+
+        Real environment variables take precedence over the .env file.
+        """
+        if dotenv_path is not None:
+            load_dotenv(dotenv_path, override=False)
+
+        return cls(
+            host=_env_str("HOST", cls.host),
+            port=_env_int("PORT", cls.port),
+            log_level=_env_str("LOG_LEVEL", cls.log_level),
+            openai_base_url=_env_str("OPENAI_BASE_URL", cls.openai_base_url),
+            openai_api_key=_env_str("OPENAI_API_KEY", cls.openai_api_key),
+            stt_module=_env_str("STT_MODULE", cls.stt_module),
+            stt_model=_env_str("STT_MODEL", cls.stt_model),
+            llm_module=_env_str("LLM_MODULE", cls.llm_module),
+            llm_model=_env_str("LLM_MODEL", cls.llm_model),
+            tts_module=_env_str("TTS_MODULE", cls.tts_module),
+            tts_model=_env_str("TTS_MODEL", cls.tts_model),
+            tts_voice=_env_str("TTS_VOICE", cls.tts_voice),
+            tts_voice_ref=_env_opt_str("TTS_VOICE_REF"),
+            system_prompt=_env_str("SYSTEM_PROMPT", cls.system_prompt),
+            context_window_tokens=_env_opt_int("CONTEXT_WINDOW_TOKENS"),
+        )
+
+
+def _env_str(name: str, default: str) -> str:
+    """Read a non-empty string environment variable, falling back to ``default``."""
+    value = os.environ.get(name)
+    return value if value not in (None, "") else default
+
+
+def _env_opt_str(name: str) -> str | None:
+    """Read a string environment variable, returning ``None`` when unset or empty."""
+    value = os.environ.get(name)
+    return value if value not in (None, "") else None
+
+
+def _env_opt_int(name: str) -> int | None:
+    """Read an integer environment variable, ``None`` when unset or empty."""
+    value = _env_opt_str(name)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        msg = f"Environment variable {name} must be an integer, got {value!r}"
+        raise ValueError(msg) from exc
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer environment variable, falling back to ``default``."""
+    value = os.environ.get(name)
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except ValueError as exc:
+        msg = f"Environment variable {name} must be an integer, got {value!r}"
+        raise ValueError(msg) from exc

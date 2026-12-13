@@ -1,0 +1,288 @@
+"""FastAPI signaling server and pipecat WorkerRunner lifecycle.
+
+The HTTP server is always up, but a pipecat session (a ``PipelineWorker``
+running the STT -> LLM -> TTS pipeline) is only started when a client
+initiates a WebRTC connection via ``POST /offer``. The session then lives
+until the client disconnects or the server shuts down.
+"""
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from loguru import logger
+from pipecat.transports.smallwebrtc.request_handler import (
+    IceCandidate,
+    SmallWebRTCPatchRequest,
+    SmallWebRTCRequest,
+    SmallWebRTCRequestHandler,
+)
+from pipecat.workers.runner import WorkerRunner
+from pydantic import BaseModel
+
+from .config import Settings
+from .llm_context import context_usage, resolve_context_window
+from .readiness import ReadinessChecker
+from .session import Session, build_session
+from .voices import Voice, list_voices, resolve_voice
+
+# Accepted speech rate range for POST /offer; matches the OpenAI TTS API.
+SPEED_MIN = 0.25
+SPEED_MAX = 4.0
+
+
+class OfferRequest(BaseModel):
+    """Body of ``POST /offer``: the client's SDP offer."""
+
+    sdp: str
+    type: str = "offer"
+    pc_id: str | None = None
+    restart_pc: bool | None = None
+    # Voice selected in the frontend (an id from GET /voices). Optional; when
+    # omitted the server falls back to TTS_VOICE_REF or the first catalog voice.
+    voice: str | None = None
+    # Speech rate multiplier selected in the frontend (above 1 speaks faster).
+    # Optional; 1.0/None is the native rate. Backends without a native speed
+    # parameter (llama.cpp's Qwen3-TTS) are time-stretched post-synthesis.
+    speed: float | None = None
+
+
+class CandidateRequest(BaseModel):
+    """Body of ``POST /candidate``: trickle-ICE candidates for a peer connection."""
+
+    pc_id: str
+    candidates: list[dict[str, Any]]
+
+
+def _require_voice(voice_id: str | None) -> Voice | None:
+    """Resolve the requested voice id, or reject it with a 400.
+
+    ``None`` (client picked no voice) is valid: the session then falls back to
+    ``TTS_VOICE_REF`` or the first catalog voice.
+    """
+    if voice_id is None:
+        return None
+    voice = resolve_voice(voice_id)
+    if voice is None:
+        known = ", ".join(v.id for v in list_voices()) or "(catalog is empty)"
+        msg = f"Unknown voice '{voice_id}'. Known voices: {known}"
+        raise HTTPException(status_code=400, detail=msg)
+    return voice
+
+
+def _require_speed(speed: float | None) -> float | None:
+    """Validate the requested speech rate, or reject the offer with a 400.
+
+    ``None`` (client picked no rate) is valid: the session then runs at the
+    TTS service default of 1.0.
+    """
+    if speed is None:
+        return None
+    if not SPEED_MIN <= speed <= SPEED_MAX:
+        msg = f"Speed {speed} out of range ({SPEED_MIN} to {SPEED_MAX})"
+        raise HTTPException(status_code=400, detail=msg)
+    return speed
+
+
+def _context_response(
+    sessions: dict[str, Session],
+    context_window_tokens: int | None,
+    pc_id: str,
+) -> dict[str, Any]:
+    """Build the ``GET /context`` payload for one session, or reject with a 404.
+
+    ``context_window_tokens`` is the window resolved at startup (None while
+    the lifespan has not resolved it yet).
+    """
+    session = sessions.get(pc_id)
+    if session is None:
+        msg = f"No active session '{pc_id}'"
+        raise HTTPException(status_code=404, detail=msg)
+    return context_usage(session.context, context_window_tokens)
+
+
+def create_app(
+    settings: Settings,
+    runner: WorkerRunner,
+    request_handler: SmallWebRTCRequestHandler,
+) -> FastAPI:
+    """Build the FastAPI app that signals WebRTC sessions to the pipecat runner."""
+    sessions: dict[str, Session] = {}  # pc_id -> running session
+    # The conversation model's context window in tokens, resolved once at
+    # startup (CONTEXT_WINDOW_TOKENS, else detected from the model server —
+    # see backend/llm_context.py). Sessions started before the lifespan
+    # resolves it run without summarization; uvicorn only serves requests
+    # after the lifespan completes, so in practice every session gets it.
+    context_window_tokens: int | None = None
+    # A live session owns the GPU: while any session is running the readiness
+    # checker must not send probe requests, which would only compete with the
+    # pipeline for model slots and add latency to the conversation.
+    readiness = ReadinessChecker(settings, session_count=lambda: len(sessions))
+
+    async def lifespan(_app: FastAPI):
+        nonlocal context_window_tokens
+        # Kick off the first readiness check as soon as the app boots: against
+        # a cold model server this starts loading the models right away, so
+        # the first /readyz poll — and the first session — finds them already
+        # up. See :mod:`backend.readiness`.
+        await readiness.snapshot()
+        # Detect the conversation model's context window so sessions can
+        # summarize long histories instead of overflowing the window.
+        context_window_tokens = await resolve_context_window(settings)
+        logger.info(f"Conversation context window: {context_window_tokens} tokens")
+        yield
+        await readiness.aclose()
+
+    app = FastAPI(title="backend", version="0.1.0", lifespan=lifespan)
+    # Allow browser clients (e.g. the Svelte frontend) running on a different
+    # origin — such as the Vite dev server — to reach the signaling endpoints.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    async def start_session(
+        webrtc_connection, voice: Voice | None = None, speed: float | None = None
+    ) -> None:
+        """Callback invoked by the request handler for each new WebRTC connection."""
+        pc_id = webrtc_connection.pc_id
+        session = build_session(
+            settings,
+            webrtc_connection,
+            voice=voice,
+            tts_speed=speed,
+            context_window_tokens=context_window_tokens,
+        )
+
+        @session.worker.event_handler("on_pipeline_finished")
+        async def _on_pipeline_finished(_worker, _frame) -> None:
+            sessions.pop(pc_id, None)
+            logger.info(f"[{pc_id}] Session finished")
+
+        sessions[pc_id] = session
+        logger.info(f"[{pc_id}] Starting session")
+        await runner.add_workers(session.worker)
+
+    @app.get("/voices")
+    async def get_voices() -> dict[str, Any]:
+        """List the selectable TTS voices; the first entry is the default."""
+        catalog = list_voices()
+        return {
+            "default_voice": catalog[0].id if catalog else None,
+            "voices": [{"id": voice.id, "name": voice.name} for voice in catalog],
+        }
+
+    @app.post("/offer")
+    async def offer(request: OfferRequest) -> dict[str, str]:
+        """Exchange an SDP offer for an answer and start a session."""
+        # Validate before touching the SDP so a bad voice id or speed fails
+        # fast with a clear error instead of a broken session.
+        voice = _require_voice(request.voice)
+        speed = _require_speed(request.speed)
+
+        rtc_request = SmallWebRTCRequest(
+            sdp=request.sdp,
+            type=request.type,
+            pc_id=request.pc_id,
+            restart_pc=request.restart_pc,
+        )
+
+        async def on_new_connection(webrtc_connection) -> None:
+            await start_session(webrtc_connection, voice=voice, speed=speed)
+
+        answer = await request_handler.handle_web_request(rtc_request, on_new_connection)
+        if answer is None:
+            msg = "Failed to create SDP answer"
+            raise RuntimeError(msg)
+        logger.info("Sent SDP answer")
+        return answer
+
+    @app.post("/candidate")
+    async def candidate(request: CandidateRequest) -> dict[str, bool]:
+        """Add trickle-ICE candidates to an existing peer connection."""
+        candidates = [IceCandidate(**item) for item in request.candidates]
+        await request_handler.handle_patch_request(
+            SmallWebRTCPatchRequest(pc_id=request.pc_id, candidates=candidates)
+        )
+        return {"ok": True}
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        """Liveness probe including the currently active sessions."""
+        return {"status": "ok", "active_sessions": sorted(sessions)}
+
+    @app.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        """Readiness of the STT/LLM/TTS model backend, polled by the frontend.
+
+        The first call — and every call until every stage has answered
+        successfully once — kicks off a background check that sends one
+        minimal request per pipeline stage; a cold model server needs ~30 s
+        to load all models. Once the check succeeds the result latches and
+        the models are never probed again, and no check is started while a
+        session is active. ``ready`` is true only when every stage answered,
+        ``checking`` marks an in-flight check. See :mod:`backend.readiness`.
+        """
+        return await readiness.snapshot()
+
+    @app.get("/context")
+    async def context(pc_id: str) -> dict[str, Any]:
+        """How full a session's LLM context is; polled by the frontend while connected.
+
+        Reports pipecat's own token estimate for the session's conversation
+        history, the context window resolved at startup, and the
+        estimated-token threshold at which the oldest turns get summarized
+        away (``summarize_at_tokens``) — the point the frontend's progress
+        bar reaches at 100%. 404 once the session is gone. See
+        :func:`backend.llm_context.context_usage`.
+        """
+        return _context_response(sessions, context_window_tokens, pc_id)
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        """Serve the minimal browser client."""
+        return FileResponse(Path(__file__).parent / "static" / "index.html")
+
+    return app
+
+
+async def run_server(settings: Settings) -> None:
+    """Run the signaling server together with the pipecat worker runner.
+
+    The runner is started with ``auto_end=False`` so it stays alive for the
+    whole lifetime of the process and sessions can be added/removed freely.
+    """
+    request_handler = SmallWebRTCRequestHandler()
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+
+    ready = asyncio.Event()
+
+    @runner.event_handler("on_ready")
+    async def _on_ready(_runner: WorkerRunner) -> None:
+        ready.set()
+
+    runner_task = asyncio.create_task(runner.run(auto_end=False))
+    await ready.wait()
+
+    app = create_app(settings, runner, request_handler)
+    config = uvicorn.Config(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level=settings.log_level.lower(),
+    )
+    server = uvicorn.Server(config)
+    logger.info(f"Listening on http://{settings.host}:{settings.port}")
+    try:
+        await server.serve()
+    finally:
+        logger.info("Shutting down")
+        await request_handler.close()
+        await runner.cancel()
+        await runner_task

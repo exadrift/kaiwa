@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>backend — voice session</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
+      button { font-size: 1rem; padding: 0.5rem 1rem; margin-right: 0.5rem; }
+      #status { color: #666; }
+    </style>
+  </head>
+  <body>
+    <h1>Voice session</h1>
+    <p>
+      <button id="connect">Connect</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </p>
+    <p id="status">idle</p>
+    <audio id="remote" autoplay></audio>
+
+    <script>
+      const connectBtn = document.getElementById("connect");
+      const disconnectBtn = document.getElementById("disconnect");
+      const statusEl = document.getElementById("status");
+      const remoteAudio = document.getElementById("remote");
+      let pc = null;
+
+      const setStatus = (text) => { statusEl.textContent = text; };
+
+      async function connect() {
+        setStatus("requesting microphone…");
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        pc = new RTCPeerConnection();
+        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+        pc.ontrack = (event) => { remoteAudio.srcObject = event.streams[0]; };
+        pc.onconnectionstatechange = () => setStatus(`connection: ${pc.connectionState}`);
+
+        setStatus("creating offer…");
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // Wait for ICE gathering so the offer can be sent in a single
+        // request (this minimal client does not trickle candidates; the
+        // server also exposes POST /candidate for trickle-ICE clients).
+        await new Promise((resolve) => {
+          if (pc.iceGatheringState === "complete") return resolve();
+          pc.addEventListener("icegatheringstatechange", () => {
+            if (pc.iceGatheringState === "complete") resolve();
+          });
+        });
+
+        setStatus("sending offer…");
+        const response = await fetch("/offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sdp: pc.localDescription.sdp,
+            type: pc.localDescription.type,
+          }),
+        });
+        if (!response.ok) throw new Error(`offer failed: ${response.status}`);
+        const answer = await response.json();
+        await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
+
+        connectBtn.disabled = true;
+        disconnectBtn.disabled = false;
+      }
+
+      async function disconnect() {
+        if (pc) {
+          await pc.close();
+          pc = null;
+        }
+        remoteAudio.srcObject = null;
+        connectBtn.disabled = false;
+        disconnectBtn.disabled = true;
+        setStatus("idle");
+      }
+
+      connectBtn.addEventListener("click", () =>
+        connect().catch((err) => setStatus(`error: ${err}`)),
+      );
+      disconnectBtn.addEventListener("click", disconnect);
+    </script>
+  </body>
+</html>

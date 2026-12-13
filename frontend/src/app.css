@@ -1,0 +1,12 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  /* Palette variables are defined on <html> in App.svelte; resolve them here so
+     the page background follows the active theme instead of a hardcoded color. */
+  color: var(--fg);
+  background: var(--bg);
+}

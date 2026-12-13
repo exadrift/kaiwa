@@ -1,0 +1,185 @@
+# Backend
+
+Boilerplate Python backend project, managed with [uv](https://docs.astral.sh/uv/).
+
+It hosts a minimal [Pipecat](https://docs.pipecat.ai/) voice pipeline over
+WebRTC: a session starts when a browser client connects and runs until it is
+torn down. STT, LLM and TTS modules and models are configured via `.env` and
+all point at one shared OpenAI-compatible base URL.
+
+## Requirements
+
+- [uv](https://docs.astral.sh/uv/#installation) (Python itself is managed by uv)
+
+## Setup
+
+```bash
+uv sync
+cp .env.example .env   # then adjust to your OpenAI-compatible backend
+```
+
+## Usage
+
+```bash
+uv run backend          # run the server (default: http://0.0.0.0:7860)
+uv run python -m backend
+```
+
+Then open <http://localhost:7860/> in a browser (Chrome recommended), allow
+microphone access and press **Connect**. A pipecat session
+(`STT → LLM → TTS` over WebRTC) is created for the connection and torn down
+when you press **Disconnect** or close the page.
+
+### Endpoints
+
+| Method | Path          | Purpose                                        |
+| ------ | ------------- | ---------------------------------------------- |
+| POST   | `/offer`      | SDP offer/answer exchange, starts a session    |
+| POST   | `/candidate`  | Trickle-ICE candidates for an existing peer    |
+| GET    | `/voices`     | Selectable TTS voices (first entry is default) |
+| GET    | `/healthz`    | Liveness probe + active session list           |
+| GET    | `/readyz`     | Readiness of the STT/LLM/TTS model backend     |
+| GET    | `/context`    | Context usage of a session (`?pc_id=`)         |
+| GET    | `/`           | Minimal browser client                         |
+
+### Configuration
+
+All settings live in `.env` (see `.env.example`). The three pipeline stages
+each take a module (short name or dotted path to a pipecat service class) and
+a model, and share `OPENAI_BASE_URL` / `OPENAI_API_KEY`:
+
+```ini
+OPENAI_BASE_URL=http://localhost:8000/v1
+STT_MODULE=openai            # or openai_realtime, or a dotted path
+STT_MODEL=gpt-4o-mini-transcribe
+LLM_MODULE=openai
+LLM_MODEL=gpt-4.1-mini
+TTS_MODULE=openai
+TTS_MODEL=gpt-4o-mini-tts
+TTS_VOICE=alloy
+# TTS_MODULE=openai_voice_ref      # pins the voice to a speaker reference clip
+# TTS_VOICE_REF=/path/to/voice.wav # fallback clip when no voice is selected
+# CONTEXT_WINDOW_TOKENS=65536      # context window for auto-summarization (default: detected)
+```
+
+`openai_realtime` services derive a `ws(s)://…/realtime` URL from
+`OPENAI_BASE_URL` automatically.
+
+`SYSTEM_PROMPT` sets the system prompt of the conversational model: it is
+sent as the first message of every session's LLM context, so the whole
+conversation follows it. The default is a friendly Japanese-tutor persona
+("Yuuko") that keeps the conversation in Japanese — see
+`DEFAULT_SYSTEM_PROMPT` in `src/backend/config.py`.
+
+### Long conversations
+
+A session's LLM context grows with every turn, but the conversation model
+serves a finite context window. Once a session's history approaches the
+window, the backend automatically summarizes the oldest turns into a single
+summary message (the most recent turns are kept verbatim), so conversations
+can run indefinitely.
+
+The window is detected at startup from the model's `context_length` on
+`OPENAI_BASE_URL` — llama-server reports it on its `/v1/models` endpoint —
+and the startup log shows the result (`Conversation context window: N
+tokens`). Set `CONTEXT_WINDOW_TOKENS` to override the detection (e.g. when
+the server does not report the window, or to budget a smaller window than
+the server offers). If detection fails the backend assumes a conservative
+8192 tokens; see `src/backend/llm_context.py`.
+
+While a session is connected the frontend polls `GET /context?pc_id=…` and
+renders the history size as a progress bar below the status line: it fills
+as the conversation grows and drops back down when the oldest turns are
+summarized away at the threshold (the bar measures pipecat's own token
+estimate against that threshold, so 100% is exactly when history is
+compressed).
+
+### Voices
+
+The `openai_voice_ref` TTS module pins the generated voice to a speaker
+reference clip. Use it with backends whose TTS model has no predefined voices
+— llama.cpp's Qwen3-TTS otherwise samples a random speaker per request, so
+the voice changes between sentences.
+
+Every `*.wav` / `*.mp3` clip in `assets/voices/` is one selectable voice
+(sorted by file name; the first is the default). `GET /voices` lists them and
+`POST /offer` accepts a `voice` id — the frontend sends the voice the user
+picked, and each session synthesizes with that clip for its whole lifetime.
+To add a voice, drop a clean speech recording (30 s or less) into
+`assets/voices/`; no code change required. `TTS_VOICE_REF` overrides the
+fallback used when a client selects no voice.
+
+### Speech speed
+
+`POST /offer` also accepts a `speed` field: a speech rate multiplier between
+0.25 and 4.0 (1.0 = native rate). The frontend renders it as a 0.5–2× slider,
+and each session keeps the rate chosen at connect time.
+
+How the rate is applied depends on the TTS module:
+
+- `openai_voice_ref` (llama.cpp's Qwen3-TTS): the backend has **no native
+  speed parameter** — it rejects `speed` with a 400 — so the service buffers
+  each synthesized sentence and time-stretches it with a pitch-preserving
+  WSOLA algorithm (`src/backend/timestretch.py`). The local server generates
+  speech ~3× faster than real time, so buffering adds only a fraction of a
+  second of latency per sentence.
+- `openai` / `openai_realtime`: the rate is forwarded natively to the
+  OpenAI-compatible API as the `speed` request parameter.
+
+### Readiness
+
+The model server loads each model on first use, which takes ~30 s on a cold
+start before the pipeline can serve requests. `GET /readyz` reports whether
+the whole backend is actually ready: app startup (or the first poll) kicks off
+a background check that sends one minimal request per stage — a 1-token chat
+completion for the LLM, a short synthesis for TTS and a silent-audio
+transcription for STT — concurrently, so a cold start finishes as soon as the
+slowest model is loaded. The payload looks like:
+
+```json
+{
+  "ready": true,
+  "checking": false,
+  "checked_at": "2026-12-12T20:16:22+00:00",
+  "stages": {
+    "stt": {"ok": true, "latency_ms": 2165, "error": null, "checked_at": "…"},
+    "llm": {"ok": true, "latency_ms": 280, "error": null, "checked_at": "…"},
+    "tts": {"ok": true, "latency_ms": 2868, "error": null, "checked_at": "…"}
+  }
+}
+```
+
+`ready` is true only when every stage answered; `checking` marks an in-flight
+check; per-stage `ok`/`error`/`latency_ms` say which stage is the problem.
+Probing stops for good once every stage has answered: the result *latches*
+and no model request is ever sent again (until the backend restarts), so a
+live session never competes with readiness probes for GPU time. Checks are
+also suppressed while any session is active, even before the first success.
+Failures are retried with exponential backoff — 2 s doubling per consecutive
+failure up to a 60 s cap (`RETRY_BACKOFF_S` / `MAX_RETRY_BACKOFF_S` in
+`src/backend/readiness.py`) — so browser polling never hammers the models,
+and a persistently broken stage (a dead runner, a lost GPU device) is probed
+at most once a minute instead of every couple of seconds, while still
+recovering on its own once fixed. The frontend polls `/readyz` every 2.5 s
+until the pipeline is warm — the Start button stays disabled until then — then
+slows to once every 15 s; those later polls are cheap cache reads that still
+notice a backend restart. Because the result latches, a model server that
+dies *after* the first success is only noticed when a session fails or the
+backend restarts. The UI shows a status dot plus per-stage chips in the
+connection panel, and keeps polling while the backend is unreachable so the
+indicator recovers on its own (e.g. when the port-forward comes back).
+
+## Testing & Linting
+
+```bash
+uv run pytest           # run tests
+uv run ruff check .     # lint
+uv run ruff format .    # format
+```
+
+## Adding Dependencies
+
+```bash
+uv add <package>            # runtime dependency
+uv add --group dev <package> # dev dependency
+```

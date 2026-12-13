@@ -1,0 +1,175 @@
+"""Factory that builds the STT, LLM and TTS services from configuration.
+
+Each pipeline stage names the module to use via environment variables
+(``STT_MODULE``, ``LLM_MODULE``, ``TTS_MODULE``). A module is either a short
+name from :data:`SERVICE_REGISTRY` below or a dotted path to any pipecat
+service class (e.g. ``pipecat.services.openai.stt.OpenAISTTService``).
+
+Every service is constructed against the shared OpenAI-compatible backend
+(``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``) whenever its class accepts
+``api_key`` / ``base_url``. Services that speak the OpenAI Realtime protocol
+derive a ``ws(s)://...`` URL from the HTTP base URL automatically.
+"""
+
+import dataclasses
+import inspect
+from importlib import import_module
+from pathlib import Path
+from typing import Any
+
+from pipecat.services.llm_service import LLMService
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
+from pipecat.services.stt_service import STTService
+from pipecat.services.tts_service import TTSService
+
+from .config import Settings
+from .tts import KaiwaTTSService
+
+# Short names available out of the box, per pipeline stage.
+SERVICE_REGISTRY: dict[str, dict[str, type]] = {
+    "stt": {
+        "openai": OpenAISTTService,
+        "openai_realtime": OpenAIRealtimeSTTService,
+    },
+    "llm": {
+        "openai": OpenAILLMService,
+    },
+    "tts": {
+        "openai": OpenAITTSService,
+        "openai_realtime": OpenAIRealtimeTTSService,
+        # OpenAI-compatible TTS pinned to a fixed speaker reference clip, for
+        # backends whose TTS model has no predefined voices (e.g. llama.cpp's
+        # Qwen3-TTS, which would otherwise sample a random voice per request).
+        "openai_voice_ref": KaiwaTTSService,
+    },
+}
+
+
+def build_services(
+    settings: Settings,
+    *,
+    voice_ref: str | Path | None = None,
+    tts_speed: float | None = None,
+) -> tuple[STTService, LLMService, TTSService]:
+    """Instantiate the STT, LLM and TTS services described by ``settings``.
+
+    ``voice_ref`` selects the TTS speaker reference clip for this session and
+    overrides ``settings.tts_voice_ref`` (see :mod:`backend.voices`). It is
+    ignored by TTS services that do not accept a ``voice_ref`` argument.
+
+    ``tts_speed`` is the per-session speech rate multiplier chosen by the
+    client (above 1 speaks faster). Services that support speed take it as an
+    init parameter — native for OpenAI-compatible TTS, a time stretch for
+    :class:`~backend.tts.KaiwaTTSService` — or via their ``Settings`` field;
+    it is ignored by services that have neither.
+    """
+    stt = _build("stt", settings.stt_module, settings.stt_model, settings)
+    llm = _build("llm", settings.llm_module, settings.llm_model, settings)
+    tts = _build(
+        "tts",
+        settings.tts_module,
+        settings.tts_model,
+        settings,
+        voice=settings.tts_voice,
+        voice_ref=voice_ref if voice_ref is not None else settings.tts_voice_ref,
+        speed=tts_speed,
+    )
+    return stt, llm, tts
+
+
+def to_realtime_url(base_url: str) -> str:
+    """Convert an OpenAI-compatible HTTP(S) base URL to a Realtime WebSocket URL."""
+    url = base_url.rstrip("/")
+    if url.endswith("/realtime"):
+        return url
+    if url.startswith("https://"):
+        return f"wss://{url[len('https://') :]}/realtime"
+    if url.startswith("http://"):
+        return f"ws://{url[len('http://') :]}/realtime"
+    return url
+
+
+def _resolve(stage: str, module: str) -> type:
+    """Resolve a stage module name to a pipecat service class."""
+    if "." in module:  # dotted path like "pipecat.services.openai.stt.OpenAISTTService"
+        module_path, _, class_name = module.rpartition(".")
+        try:
+            return getattr(import_module(module_path), class_name)
+        except (ImportError, AttributeError) as exc:
+            msg = f"Cannot import service '{module}': {exc}"
+            raise ValueError(msg) from exc
+
+    registry = SERVICE_REGISTRY.get(stage, {})
+    if module not in registry:
+        known = ", ".join(sorted(registry)) or "(none)"
+        msg = (
+            f"Unknown {stage.upper()} module '{module}'. "
+            f"Known short names: {known}. "
+            "Alternatively use a dotted path, e.g. 'pipecat.services.openai.stt.OpenAISTTService'."
+        )
+        raise ValueError(msg)
+    return registry[module]
+
+
+def _build(
+    stage: str,
+    module: str,
+    model: str,
+    settings: Settings,
+    *,
+    voice: str | None = None,
+    voice_ref: str | None = None,
+    speed: float | None = None,
+) -> Any:
+    """Instantiate one service class, wiring it to the shared OpenAI backend."""
+    service_cls = _resolve(stage, module)
+    params = inspect.signature(service_cls.__init__).parameters
+    # Some services (e.g. OpenAILLMService) forward api_key/base_url to their
+    # parent class through **kwargs instead of declaring them explicitly.
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    kwargs: dict[str, Any] = {}
+    if "api_key" in params or accepts_kwargs:
+        kwargs["api_key"] = settings.openai_api_key
+    if "base_url" in params or accepts_kwargs:
+        kwargs["base_url"] = _maybe_realtime_url(params.get("base_url"), settings.openai_base_url)
+
+    settings_cls = getattr(service_cls, "Settings", None)
+    setting_fields = _settings_fields(settings_cls)
+    setting_kwargs: dict[str, Any] = {}
+    if model and "model" in setting_fields:
+        setting_kwargs["model"] = model
+    if voice and "voice" in setting_fields:
+        setting_kwargs["voice"] = voice
+    # Speed: services that declare a ``speed`` init parameter consume it
+    # directly (OpenAITTSService forwards it to the API natively;
+    # KaiwaTTSService time-stretches the audio because llama.cpp rejects the
+    # parameter). Otherwise fall back to the Settings dataclass field.
+    if speed is not None and "speed" not in params and "speed" in setting_fields:
+        setting_kwargs["speed"] = speed
+    if setting_kwargs and settings_cls is not None:
+        kwargs["settings"] = settings_cls(**setting_kwargs)
+    elif model and "model" in params:
+        kwargs["model"] = model
+    if voice_ref and "voice_ref" in params:
+        kwargs["voice_ref"] = voice_ref
+    if speed is not None and "speed" in params:
+        kwargs["speed"] = speed
+
+    return service_cls(**kwargs)
+
+
+def _maybe_realtime_url(base_url_param: inspect.Parameter | None, base_url: str) -> str:
+    """Use the Realtime WebSocket URL when the service defaults to a realtime endpoint."""
+    default = base_url_param.default if base_url_param is not None else None
+    wants_realtime = isinstance(default, str) and "realtime" in default
+    return to_realtime_url(base_url) if wants_realtime else base_url
+
+
+def _settings_fields(settings_cls: Any) -> set[str]:
+    """Return the field names of a service ``Settings`` dataclass (if any)."""
+    if settings_cls is None or not dataclasses.is_dataclass(settings_cls):
+        return set()
+    return {f.name for f in dataclasses.fields(settings_cls)}
