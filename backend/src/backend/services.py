@@ -17,6 +17,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pipecat.services.llm_service import LLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
@@ -26,6 +27,7 @@ from pipecat.services.tts_service import TTSService
 
 from .config import Settings
 from .tts import KaiwaTTSService
+from .tts_text import tts_text_transformer
 
 # Short names available out of the box, per pipeline stage.
 SERVICE_REGISTRY: dict[str, dict[str, type]] = {
@@ -64,6 +66,11 @@ def build_services(
     init parameter — native for OpenAI-compatible TTS, a time stretch for
     :class:`~backend.tts.KaiwaTTSService` — or via their ``Settings`` field;
     it is ignored by services that have neither.
+
+    The TTS service also gets the reply-text cleanup of
+    :mod:`backend.tts_text` (quotation marks dropped, parenthesized readings
+    resolved per ``settings.parentheses_removal``) registered as a pipecat
+    text transform, so only the synthesized speech is affected.
     """
     stt = _build("stt", settings.stt_module, settings.stt_model, settings)
     llm = _build("llm", settings.llm_module, settings.llm_model, settings)
@@ -76,7 +83,27 @@ def build_services(
         voice_ref=voice_ref if voice_ref is not None else settings.tts_voice_ref,
         speed=tts_speed,
     )
+    _attach_tts_text_cleanup(tts, settings.parentheses_removal)
     return stt, llm, tts
+
+
+def _attach_tts_text_cleanup(tts: Any, mode: str) -> None:
+    """Register the reply-text cleanup of :mod:`backend.tts_text` on ``tts``.
+
+    pipecat applies a TTS service's text transforms to the aggregated reply
+    text just before synthesis: the engine never sees quotation marks or
+    parenthesized readings, while the conversation context keeps the text as
+    the LLM wrote it. A TTS service that is not a
+    :class:`~pipecat.services.tts_service.TTSService` cannot carry transforms;
+    warn instead of failing silently so the gap stays visible.
+    """
+    if not hasattr(tts, "add_text_transformer"):
+        logger.warning(
+            f"TTS service {type(tts).__name__} does not support text transforms; "
+            "quotes and parenthesized readings will be synthesized as written."
+        )
+        return
+    tts.add_text_transformer(tts_text_transformer(mode))
 
 
 def to_realtime_url(base_url: str) -> str:

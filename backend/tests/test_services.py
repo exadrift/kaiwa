@@ -102,6 +102,29 @@ def test_build_services_tts_speed_plain_openai_is_native():
     assert tts._settings.speed == pytest.approx(1.25)
 
 
+def test_build_services_attaches_tts_text_cleanup():
+    _stt, _llm, tts = build_services(Settings())
+    # The reply-text cleanup runs as a pipecat text transform on the TTS
+    # service: it reaches the synthesizer only, the context keeps the LLM's
+    # text as written.
+    assert len(tts._text_transforms) == 1
+    text_type, _transform = tts._text_transforms[0]
+    assert text_type == "*"
+
+
+async def test_build_services_tts_text_cleanup_follows_settings():
+    settings = Settings(parentheses_removal="in")
+    _stt, _llm, tts = build_services(settings)
+    _text_type, transform = tts._text_transforms[0]
+    assert await transform("「裕子（ゆうこ）」", "sentence") == "裕子"
+
+
+def test_build_services_voice_ref_tts_gets_cleanup_too():
+    settings = Settings(tts_module="openai_voice_ref")
+    _stt, _llm, tts = build_services(settings)
+    assert len(tts._text_transforms) == 1
+
+
 def test_unknown_module_raises():
     settings = Settings(llm_module="nope")
     with pytest.raises(ValueError, match="Unknown LLM module"):

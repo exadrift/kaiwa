@@ -6,6 +6,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .tts_text import REMOVAL_BEFORE, REMOVAL_MODES
+
 DEFAULT_SYSTEM_PROMPT = (
     "You are Yuuko, a friendly Japanese language tutor. "
     "Keep the conversation in Japanese, except when the learner directly asks "
@@ -45,6 +47,11 @@ class Settings:
     # Qwen3-TTS); see src/backend/tts.py. None uses the bundled
     # assets/tts-voice-ref.wav.
     tts_voice_ref: str | None = None
+    # How parenthesized readings in the LLM's replies are handled before TTS
+    # synthesis, e.g. 岡山（おかやま）: "before" (default) speaks the reading
+    # in place of the word, "in" keeps the word and drops the reading. See
+    # src/backend/tts_text.py.
+    parentheses_removal: str = REMOVAL_BEFORE
 
     # Conversation
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
@@ -78,6 +85,9 @@ class Settings:
             tts_model=_env_str("TTS_MODEL", cls.tts_model),
             tts_voice=_env_str("TTS_VOICE", cls.tts_voice),
             tts_voice_ref=_env_opt_str("TTS_VOICE_REF"),
+            parentheses_removal=_env_choice(
+                "PARENTHESES_REMOVAL", cls.parentheses_removal, REMOVAL_MODES
+            ),
             system_prompt=_env_str("SYSTEM_PROMPT", cls.system_prompt),
             context_window_tokens=_env_opt_int("CONTEXT_WINDOW_TOKENS"),
         )
@@ -93,6 +103,16 @@ def _env_opt_str(name: str) -> str | None:
     """Read a string environment variable, returning ``None`` when unset or empty."""
     value = os.environ.get(name)
     return value if value not in (None, "") else None
+
+
+def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Read an environment variable restricted to ``choices``, falling back to ``default``."""
+    value = _env_str(name, default)
+    if value not in choices:
+        allowed = ", ".join(repr(choice) for choice in choices)
+        msg = f"Environment variable {name} must be one of {allowed}, got {value!r}"
+        raise ValueError(msg)
+    return value
 
 
 def _env_opt_int(name: str) -> int | None:

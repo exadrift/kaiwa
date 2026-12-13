@@ -60,6 +60,7 @@ TTS_VOICE=alloy
 # TTS_MODULE=openai_voice_ref      # pins the voice to a speaker reference clip
 # TTS_VOICE_REF=/path/to/voice.wav # fallback clip when no voice is selected
 # CONTEXT_WINDOW_TOKENS=65536      # context window for auto-summarization (default: detected)
+# PARENTHESES_REMOVAL=before        # furigana handling for TTS: before | in
 ```
 
 `openai_realtime` services derive a `ws(s)://…/realtime` URL from
@@ -125,6 +126,22 @@ How the rate is applied depends on the TTS module:
   second of latency per sentence.
 - `openai` / `openai_realtime`: the rate is forwarded natively to the
   OpenAI-compatible API as the `speed` request parameter.
+
+### TTS text cleanup
+
+Japanese replies annotate words with parenthesized readings — 岡山（おかやま）
+— and quote them with 「」. Before synthesis the backend drops quotation
+characters and resolves the annotations (`src/backend/tts_text.py`), so the
+engine never reads an annotated name twice. `PARENTHESES_REMOVAL` picks how
+an annotation is resolved:
+
+- `before` (default): the word is replaced by its reading — 岡山（おかやま）
+  is spoken as おかやま.
+- `in`: the word is kept and the reading dropped — 岡山.
+
+The cleanup runs as a pipecat text transform on the TTS service, so it only
+affects what is spoken: the conversation context keeps the text as the LLM
+wrote it.
 
 ### Readiness
 

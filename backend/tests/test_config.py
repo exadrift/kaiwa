@@ -18,6 +18,7 @@ ENV_VARS = (
     "TTS_MODEL",
     "TTS_VOICE",
     "TTS_VOICE_REF",
+    "PARENTHESES_REMOVAL",
     "SYSTEM_PROMPT",
     "CONTEXT_WINDOW_TOKENS",
 )
@@ -41,6 +42,7 @@ def test_defaults(clean_env):
     assert settings.tts_module == "openai"
     assert settings.tts_voice == "alloy"
     assert settings.tts_voice_ref is None
+    assert settings.parentheses_removal == "before"
     assert settings.system_prompt == DEFAULT_SYSTEM_PROMPT
     assert settings.context_window_tokens is None
 
@@ -50,22 +52,26 @@ def test_from_env_overrides(clean_env, monkeypatch):
     monkeypatch.setenv("OPENAI_BASE_URL", "http://example:1234/v1")
     monkeypatch.setenv("TTS_VOICE", "nova")
     monkeypatch.setenv("TTS_VOICE_REF", "/tmp/voice.wav")
+    monkeypatch.setenv("PARENTHESES_REMOVAL", "in")
     monkeypatch.setenv("SYSTEM_PROMPT", "Talk like a pirate.")
     settings = Settings.from_env(dotenv_path=None)
     assert settings.port == 9000
     assert settings.openai_base_url == "http://example:1234/v1"
     assert settings.tts_voice == "nova"
     assert settings.tts_voice_ref == "/tmp/voice.wav"
+    assert settings.parentheses_removal == "in"
     assert settings.system_prompt == "Talk like a pirate."
 
 
 def test_empty_env_falls_back_to_defaults(clean_env, monkeypatch):
     monkeypatch.setenv("PORT", "")
     monkeypatch.setenv("TTS_VOICE_REF", "")
+    monkeypatch.setenv("PARENTHESES_REMOVAL", "")
     monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "")
     settings = Settings.from_env(dotenv_path=None)
     assert settings.port == 7860
     assert settings.tts_voice_ref is None
+    assert settings.parentheses_removal == "before"
     assert settings.context_window_tokens is None
 
 
@@ -84,4 +90,10 @@ def test_context_window_tokens(clean_env, monkeypatch):
 def test_invalid_context_window_tokens(clean_env, monkeypatch):
     monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "not-a-number")
     with pytest.raises(ValueError, match="CONTEXT_WINDOW_TOKENS"):
+        Settings.from_env(dotenv_path=None)
+
+
+def test_invalid_parentheses_removal(clean_env, monkeypatch):
+    monkeypatch.setenv("PARENTHESES_REMOVAL", "sideways")
+    with pytest.raises(ValueError, match="PARENTHESES_REMOVAL"):
         Settings.from_env(dotenv_path=None)
