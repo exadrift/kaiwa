@@ -2,7 +2,7 @@
 
 import pytest
 
-from backend.config import DEFAULT_SYSTEM_PROMPT, Settings
+from backend.config import DEFAULT_HELLO_PROMPT, DEFAULT_SYSTEM_PROMPT, Settings
 
 ENV_VARS = (
     "HOST",
@@ -20,6 +20,7 @@ ENV_VARS = (
     "TTS_VOICE_REF",
     "PARENTHESES_REMOVAL",
     "SYSTEM_PROMPT",
+    "HELLO_PROMPT",
     "CONTEXT_WINDOW_TOKENS",
 )
 
@@ -44,6 +45,7 @@ def test_defaults(clean_env):
     assert settings.tts_voice_ref is None
     assert settings.parentheses_removal == "before"
     assert settings.system_prompt == DEFAULT_SYSTEM_PROMPT
+    assert settings.hello_prompt == DEFAULT_HELLO_PROMPT
     assert settings.context_window_tokens is None
 
 
@@ -54,6 +56,7 @@ def test_from_env_overrides(clean_env, monkeypatch):
     monkeypatch.setenv("TTS_VOICE_REF", "/tmp/voice.wav")
     monkeypatch.setenv("PARENTHESES_REMOVAL", "in")
     monkeypatch.setenv("SYSTEM_PROMPT", "Talk like a pirate.")
+    monkeypatch.setenv("HELLO_PROMPT", "Ahoy! Introduce yourself in <lang>.")
     settings = Settings.from_env(dotenv_path=None)
     assert settings.port == 9000
     assert settings.openai_base_url == "http://example:1234/v1"
@@ -61,6 +64,7 @@ def test_from_env_overrides(clean_env, monkeypatch):
     assert settings.tts_voice_ref == "/tmp/voice.wav"
     assert settings.parentheses_removal == "in"
     assert settings.system_prompt == "Talk like a pirate."
+    assert settings.hello_prompt == "Ahoy! Introduce yourself in <lang>."
 
 
 def test_empty_env_falls_back_to_defaults(clean_env, monkeypatch):

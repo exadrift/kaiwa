@@ -4,9 +4,11 @@
   let microphones = $state([]);
   let speakers = $state([]);
   let voices = $state([]);
+  let languages = $state([]);
   let selectedMic = $state('');
   let selectedSpeaker = $state('');
   let selectedVoice = $state('');
+  let selectedLanguage = $state('');
   // Speed slider position: -50..+50 with 0 = the default 1.0x speed, so the
   // thumb starts in the center of the track. Logarithmic mapping keeps equal
   // thumb movement equal relative change: each unit is ~1.4%, the left end is
@@ -46,6 +48,15 @@
   let activePcId = null;
   const CONTEXT_POLL_MS = 3000;
   const CONTEXT_FETCH_TIMEOUT_MS = 5000;
+
+  // Greeting gate (GET /greeting): the tutor speaks first — every session
+  // opens with the model greeting the learner and introducing itself in the
+  // chosen language. The microphone stays muted until the backend reports
+  // the greeting is done, so the learner only speaks after hearing it.
+  let greetingDone = $state(false);
+  let greetingTimer = null;
+  const GREETING_POLL_MS = 600;
+  const GREETING_FETCH_TIMEOUT_MS = 3000;
 
   /** Bar fill 0–100: the history size relative to the summarization point. */
   const contextPercent = $derived.by(() => {
@@ -137,6 +148,24 @@
     }
   }
 
+  async function loadLanguages() {
+    try {
+      const response = await fetch(`${BACKEND_URL}/languages`);
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      languages = data.languages ?? [];
+      // Always keep a valid selection: prefer the current one if the backend
+      // still offers it, otherwise fall back to its default language.
+      if (!languages.includes(selectedLanguage)) {
+        selectedLanguage = data.default_language ?? languages[0] ?? '';
+      }
+    } catch (err) {
+      // Language selection is optional — the backend falls back to its
+      // default language when the offer carries none.
+      console.warn(`Could not load languages: ${err.message}`);
+    }
+  }
+
   async function pollReadiness() {
     let nextDelay = READINESS_POLL_MS;
     try {
@@ -193,6 +222,57 @@
     contextTimer = setTimeout(pollContext, CONTEXT_POLL_MS);
   }
 
+  function startGreetingPolling() {
+    stopGreetingPolling();
+    if (activePcId === null) {
+      // No session id to poll (unexpected): don't leave the microphone
+      // muted forever — open the gate right away.
+      setMicEnabled(true);
+      return;
+    }
+    pollGreeting();
+  }
+
+  function stopGreetingPolling() {
+    if (greetingTimer !== null) {
+      clearTimeout(greetingTimer);
+      greetingTimer = null;
+    }
+  }
+
+  async function pollGreeting() {
+    if (!connected || activePcId === null || greetingDone) return;
+    try {
+      const response = await fetch(
+        `${BACKEND_URL}/greeting?pc_id=${encodeURIComponent(activePcId)}`,
+        { signal: AbortSignal.timeout(GREETING_FETCH_TIMEOUT_MS) },
+      );
+      if (response.status === 404) {
+        // The backend session is gone; the peer connection will follow.
+        return;
+      }
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      if (data.greeting_done) {
+        // The tutor's greeting is out: open the microphone gate.
+        greetingDone = true;
+        setMicEnabled(true);
+        if (!error) status = 'Connected';
+        return;
+      }
+    } catch {
+      // Transient failure: keep the microphone muted and retry next tick.
+    }
+    greetingTimer = setTimeout(pollGreeting, GREETING_POLL_MS);
+  }
+
+  /** Open or close the microphone gate (muted until the tutor greets us). */
+  function setMicEnabled(enabled) {
+    if (localStream) {
+      for (const track of localStream.getAudioTracks()) track.enabled = enabled;
+    }
+  }
+
   /** Human-readable token count for the meter caption. */
   function formatTokens(n) {
     if (typeof n !== 'number') return '?';
@@ -202,6 +282,7 @@
   onDestroy(() => {
     if (readinessTimer !== null) clearTimeout(readinessTimer);
     stopContextPolling();
+    stopGreetingPolling();
   });
 
   function stageTitle(stage) {
@@ -243,10 +324,10 @@
     document.documentElement.dataset.theme = theme;
   }
 
-  // Persisted UI settings: microphone, speaker, voice, and speech speed are
-  // stored in localStorage on change and restored on load, so the panel comes
-  // back the way the user left it. The theme keeps its own key (above) so it
-  // can be applied before first paint.
+  // Persisted UI settings: microphone, speaker, voice, language, and speech
+  // speed are stored in localStorage on change and restored on load, so the
+  // panel comes back the way the user left it. The theme keeps its own key
+  // (above) so it can be applied before first paint.
   const SETTINGS_KEY = 'kaiwa-settings';
   /** True once stored settings have been read; guards against saving defaults over them. */
   let settingsRestored = false;
@@ -264,6 +345,8 @@
     if (typeof saved.mic === 'string' && saved.mic !== '') selectedMic = saved.mic;
     if (typeof saved.speaker === 'string' && saved.speaker !== '') selectedSpeaker = saved.speaker;
     if (typeof saved.voice === 'string' && saved.voice !== '') selectedVoice = saved.voice;
+    if (typeof saved.language === 'string' && saved.language !== '')
+      selectedLanguage = saved.language;
     const step = Number(saved.speedStep);
     if (Number.isFinite(step)) {
       speedStep = Math.min(50, Math.max(-50, Math.round(step)));
@@ -280,6 +363,7 @@
           mic: selectedMic,
           speaker: selectedSpeaker,
           voice: selectedVoice,
+          language: selectedLanguage,
           speedStep: Number(speedStep),
         }),
       );
@@ -295,6 +379,7 @@
     void selectedMic;
     void selectedSpeaker;
     void selectedVoice;
+    void selectedLanguage;
     void speedStep;
     saveSettings();
   });
@@ -314,6 +399,7 @@
       await refreshDevices();
       navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
       await loadVoices();
+      await loadLanguages();
       status = 'Ready';
     } catch (err) {
       status = '';
@@ -369,6 +455,11 @@
       status = 'Starting session…';
       const audio = selectedMic ? { deviceId: { exact: selectedMic } } : true;
       localStream = await navigator.mediaDevices.getUserMedia({ audio });
+      // The tutor speaks first: keep the microphone muted until the backend
+      // reports the greeting is done (GET /greeting), so the learner only
+      // speaks after hearing the tutor introduce itself.
+      greetingDone = false;
+      setMicEnabled(false);
 
       pc = new RTCPeerConnection();
       for (const track of localStream.getTracks()) {
@@ -394,6 +485,7 @@
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
           voice: selectedVoice || undefined,
+          language: selectedLanguage || undefined,
           speed: speechRate,
         }),
       });
@@ -404,11 +496,12 @@
       await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
 
       connected = true;
-      status = 'Connected';
+      status = 'Connected — microphone off until the tutor greets you';
       // The SDP answer carries the peer connection id — the key the backend
-      // indexes sessions by, and what GET /context polls.
+      // indexes sessions by, and what GET /context and GET /greeting poll.
       activePcId = answer.pc_id ?? null;
       startContextPolling();
+      startGreetingPolling();
     } catch (err) {
       error = `Could not start session: ${err.message}`;
       stop();
@@ -431,6 +524,8 @@
     connected = false;
     stopContextPolling();
     contextUsage = null;
+    stopGreetingPolling();
+    greetingDone = false;
     activePcId = null;
     if (!error) status = 'Ready';
   }
@@ -527,6 +622,17 @@
         {/each}
       </select>
     </label>
+
+    {#if languages.length > 0}
+      <label class="field">
+        <span>Language</span>
+        <select bind:value={selectedLanguage} disabled={connected}>
+          {#each languages as language (language)}
+            <option value={language}>{language}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
 
     {#if voices.length > 0}
       <label class="field">

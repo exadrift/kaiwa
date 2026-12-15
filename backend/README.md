@@ -37,9 +37,11 @@ when you press **Disconnect** or close the page.
 | POST   | `/offer`      | SDP offer/answer exchange, starts a session    |
 | POST   | `/candidate`  | Trickle-ICE candidates for an existing peer    |
 | GET    | `/voices`     | Selectable TTS voices (first entry is default) |
+| GET    | `/languages`  | Conversation languages + the default one       |
 | GET    | `/healthz`    | Liveness probe + active session list           |
 | GET    | `/readyz`     | Readiness of the STT/LLM/TTS model backend     |
 | GET    | `/context`    | Context usage of a session (`?pc_id=`)         |
+| GET    | `/greeting`   | Has the session's tutor greeted (`?pc_id=`)    |
 | GET    | `/`           | Minimal browser client                         |
 
 ### Configuration
@@ -68,9 +70,17 @@ TTS_VOICE=alloy
 
 `SYSTEM_PROMPT` sets the system prompt of the conversational model: it is
 sent as the first message of every session's LLM context, so the whole
-conversation follows it. The default is a friendly Japanese-tutor persona
-("Yuuko") that keeps the conversation in Japanese — see
-`DEFAULT_SYSTEM_PROMPT` in `src/backend/config.py`.
+conversation follows it. The prompt is a template — see "Languages" below:
+`<lang>` and `<name>` are filled per session with the conversation language
+and the voice clip's name. The default is a friendly language-tutor persona;
+see `DEFAULT_SYSTEM_PROMPT` in `src/backend/config.py`.
+
+The tutor greets the learner first. Every session opens by queuing an
+internal instruction (`HELLO_PROMPT`, also a `<lang>`/`<name>` template)
+that makes the model introduce itself in the conversation language before
+the learner says anything. The frontend keeps the microphone muted until
+`GET /greeting?pc_id=…` reports the first reply is done, then opens it —
+the learner can only speak after hearing the greeting.
 
 ### Long conversations
 
@@ -109,6 +119,20 @@ picked, and each session synthesizes with that clip for its whole lifetime.
 To add a voice, drop a clean speech recording (30 s or less) into
 `assets/voices/`; no code change required. `TTS_VOICE_REF` overrides the
 fallback used when a client selects no voice.
+
+### Languages
+
+`GET /languages` lists the conversation languages the backend serves (for
+now Russian and Japanese) and which one is the default; `POST /offer`
+accepts a `language` field, and the frontend renders the choice as a
+dropdown above the voice selector.
+
+The system prompt is a template filled per session: `<lang>` becomes the
+selected language and `<name>` the file name (without extension) of the
+voice clip the session uses — "You are yuuko, a friendly Japanese language
+tutor." A session whose offer picks no language runs in `DEFAULT_LANGUAGE`
+(Japanese). Adding a language is a one-line change in
+`src/backend/languages.py`; the prompt template needs no edit.
 
 ### Speech speed
 

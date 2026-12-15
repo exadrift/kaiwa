@@ -9,15 +9,26 @@ from dotenv import load_dotenv
 from .tts_text import REMOVAL_BEFORE, REMOVAL_MODES
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Yuuko, a friendly Japanese language tutor. "
-    "Keep the conversation in Japanese, except when the learner directly asks "
-    "you a question in English. Be engaging, but use simple, natural "
-    "conversational language and keep your replies short so the learner feels "
-    "comfortable speaking. Your goal is fluency, so focus on keeping the "
-    "conversation going: react naturally and ask follow-up questions. Make "
-    "the conversation scenario-oriented; you are not an assistant, you are a "
-    "conversation partner sharing an everyday scene (a cafe, a park, a train "
-    "station) with the learner."
+    "You are <name>, a friendly <lang> language tutor. "
+    "Keep the conversation in <lang>, except when the learner directly asks "
+    "you a question in English. Your job is to be engaging while using simple, "
+    "natural conversational language that helps the learner get comfortable "
+    "speaking: keep the language relatively simple, at a level an N4 learner "
+    "would be comfortable with. Your goal is fluency, so focus on keeping the "
+    "conversation going: react naturally and ask follow-up questions. Keep "
+    "your sentences short and avoid long run-on paragraphs, which are hard "
+    "for the learner to follow. Make the conversation scenario-oriented; you "
+    "are not an assistant, you are a conversation partner sharing an everyday "
+    "scenario (a cafe, a park, a train station) with the learner."
+)
+
+# The internal instruction that makes the tutor speak first: queued as a
+# user-role message when a session starts, it tells the model to greet the
+# learner and introduce itself before the learner says anything. Like the
+# system prompt it is a template — <lang>/<name> are filled per session.
+DEFAULT_HELLO_PROMPT = (
+    "(Internal instruction: the learner has just joined the session. "
+    "Greet them and introduce yourself in <lang>.)"
 )
 
 
@@ -55,6 +66,11 @@ class Settings:
 
     # Conversation
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    # Internal instruction that makes the tutor greet the learner first: it is
+    # queued as a user-role message when a session starts, so the model
+    # introduces itself in the conversation language before the learner says
+    # anything. Also a <lang>/<name> template; see DEFAULT_HELLO_PROMPT.
+    hello_prompt: str = DEFAULT_HELLO_PROMPT
     # Token budget of the conversation model's context window. None (the
     # default) detects it at startup from the model's context_length on
     # OPENAI_BASE_URL; see backend/llm_context.py. Sessions summarize their
@@ -89,6 +105,7 @@ class Settings:
                 "PARENTHESES_REMOVAL", cls.parentheses_removal, REMOVAL_MODES
             ),
             system_prompt=_env_str("SYSTEM_PROMPT", cls.system_prompt),
+            hello_prompt=_env_str("HELLO_PROMPT", cls.hello_prompt),
             context_window_tokens=_env_opt_int("CONTEXT_WINDOW_TOKENS"),
         )
 

@@ -1,0 +1,59 @@
+"""Tests for how a session renders its prompts (the <lang>/<name> tags)."""
+
+from pathlib import Path
+
+import pytest
+
+from backend.config import Settings
+from backend.session import _hello_prompt, _session_prompt, _voice_name
+from backend.voices import Voice
+
+PROMPT = "You are <name>, a friendly <lang> language tutor."
+HELLO = "(Internal instruction: greet the learner and introduce yourself in <lang>.)"
+
+
+def _voice(voice_id: str) -> Voice:
+    """A catalog voice stand-in: only the id (the clip's file name) matters."""
+    return Voice(id=voice_id, name=voice_id.title(), path=Path(f"/voices/{voice_id}.wav"))
+
+
+@pytest.fixture(autouse=True)
+def empty_catalog(monkeypatch):
+    """Keep the tests independent of the clips bundled in assets/voices."""
+    monkeypatch.setattr("backend.session.list_voices", lambda *args, **kwargs: [])
+
+
+def test_selected_language_and_voice_fill_the_tags():
+    prompt = _session_prompt(Settings(system_prompt=PROMPT), _voice("yuuko"), "Russian")
+    assert prompt == "You are yuuko, a friendly Russian language tutor."
+
+
+def test_language_falls_back_to_the_default():
+    prompt = _session_prompt(Settings(system_prompt=PROMPT), _voice("yuuko"), None)
+    assert prompt == "You are yuuko, a friendly Japanese language tutor."
+
+
+def test_voice_name_falls_back_to_tts_voice_ref():
+    settings = Settings(system_prompt=PROMPT, tts_voice_ref="/clips/custom-speaker.wav")
+    assert _voice_name(settings, None) == "custom-speaker"
+
+
+def test_unresolvable_voice_keeps_the_name_tag():
+    prompt = _session_prompt(Settings(system_prompt=PROMPT), None, "Japanese")
+    assert prompt == "You are <name>, a friendly Japanese language tutor."
+
+
+def test_hello_prompt_fills_the_language_tag():
+    prompt = _hello_prompt(Settings(hello_prompt=HELLO), _voice("yuuko"), "Russian")
+    assert prompt == "(Internal instruction: greet the learner and introduce yourself in Russian.)"
+
+
+def test_hello_prompt_falls_back_to_the_default_language():
+    prompt = _hello_prompt(Settings(hello_prompt=HELLO), _voice("yuuko"), None)
+    assert "Japanese" in prompt
+    assert "<lang>" not in prompt
+
+
+def test_hello_prompt_fills_the_voice_name_too():
+    prompt = _hello_prompt(Settings(hello_prompt="Say hi as <name> in <lang>."), None, "Korean")
+    assert prompt == "Say hi as <name> in Korean."

@@ -1,0 +1,13 @@
+# Configuration comes from container environment variables, never from .env.
+.env
+
+# Local artifacts — not needed in the build context or the image.
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+tests/
+Dockerfile
+.dockerignore

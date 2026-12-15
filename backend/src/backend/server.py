@@ -25,6 +25,7 @@ from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
 from .config import Settings
+from .languages import DEFAULT_LANGUAGE, LANGUAGES, is_supported
 from .llm_context import context_usage, resolve_context_window
 from .readiness import ReadinessChecker
 from .session import Session, build_session
@@ -45,6 +46,10 @@ class OfferRequest(BaseModel):
     # Voice selected in the frontend (an id from GET /voices). Optional; when
     # omitted the server falls back to TTS_VOICE_REF or the first catalog voice.
     voice: str | None = None
+    # Conversation language selected in the frontend (a value from
+    # GET /languages). Optional; when omitted the session runs in
+    # backend.languages.DEFAULT_LANGUAGE.
+    language: str | None = None
     # Speech rate multiplier selected in the frontend (above 1 speaks faster).
     # Optional; 1.0/None is the native rate. Backends without a native speed
     # parameter (llama.cpp's Qwen3-TTS) are time-stretched post-synthesis.
@@ -72,6 +77,21 @@ def _require_voice(voice_id: str | None) -> Voice | None:
         msg = f"Unknown voice '{voice_id}'. Known voices: {known}"
         raise HTTPException(status_code=400, detail=msg)
     return voice
+
+
+def _require_language(language: str | None) -> str | None:
+    """Validate the requested conversation language, or reject it with a 400.
+
+    ``None`` (client picked no language) is valid: the session then runs in
+    :data:`backend.languages.DEFAULT_LANGUAGE`.
+    """
+    if language is None:
+        return None
+    if not is_supported(language):
+        known = ", ".join(LANGUAGES)
+        msg = f"Unknown language '{language}'. Known languages: {known}"
+        raise HTTPException(status_code=400, detail=msg)
+    return language
 
 
 def _require_speed(speed: float | None) -> float | None:
@@ -103,6 +123,20 @@ def _context_response(
         msg = f"No active session '{pc_id}'"
         raise HTTPException(status_code=404, detail=msg)
     return context_usage(session.context, context_window_tokens)
+
+
+def _greeting_response(sessions: dict[str, Session], pc_id: str) -> dict[str, bool]:
+    """Build the ``GET /greeting`` payload for one session, or reject with a 404.
+
+    ``greeting_done`` is true once the session's tutor has delivered its
+    opening greeting; the frontend polls this to know when it may enable
+    the microphone. See :func:`backend.session.build_session`.
+    """
+    session = sessions.get(pc_id)
+    if session is None:
+        msg = f"No active session '{pc_id}'"
+        raise HTTPException(status_code=404, detail=msg)
+    return {"greeting_done": session.greeting_done.is_set()}
 
 
 def create_app(
@@ -148,15 +182,19 @@ def create_app(
     )
 
     async def start_session(
-        webrtc_connection, voice: Voice | None = None, speed: float | None = None
+        webrtc_connection,
+        voice: Voice | None = None,
+        speed: float | None = None,
+        language: str | None = None,
     ) -> None:
         """Callback invoked by the request handler for each new WebRTC connection."""
         pc_id = webrtc_connection.pc_id
-        session = build_session(
+        session = await build_session(
             settings,
             webrtc_connection,
             voice=voice,
             tts_speed=speed,
+            language=language,
             context_window_tokens=context_window_tokens,
         )
 
@@ -178,12 +216,18 @@ def create_app(
             "voices": [{"id": voice.id, "name": voice.name} for voice in catalog],
         }
 
+    @app.get("/languages")
+    async def get_languages() -> dict[str, Any]:
+        """List the conversation languages the backend serves and the default one."""
+        return {"default_language": DEFAULT_LANGUAGE, "languages": list(LANGUAGES)}
+
     @app.post("/offer")
     async def offer(request: OfferRequest) -> dict[str, str]:
         """Exchange an SDP offer for an answer and start a session."""
-        # Validate before touching the SDP so a bad voice id or speed fails
-        # fast with a clear error instead of a broken session.
+        # Validate before touching the SDP so a bad voice id, language or
+        # speed fails fast with a clear error instead of a broken session.
         voice = _require_voice(request.voice)
+        language = _require_language(request.language)
         speed = _require_speed(request.speed)
 
         rtc_request = SmallWebRTCRequest(
@@ -194,7 +238,7 @@ def create_app(
         )
 
         async def on_new_connection(webrtc_connection) -> None:
-            await start_session(webrtc_connection, voice=voice, speed=speed)
+            await start_session(webrtc_connection, voice=voice, speed=speed, language=language)
 
         answer = await request_handler.handle_web_request(rtc_request, on_new_connection)
         if answer is None:
@@ -243,6 +287,19 @@ def create_app(
         :func:`backend.llm_context.context_usage`.
         """
         return _context_response(sessions, context_window_tokens, pc_id)
+
+    @app.get("/greeting")
+    async def greeting(pc_id: str) -> dict[str, bool]:
+        """Whether a session's tutor has greeted the learner yet; polled by the frontend.
+
+        The tutor speaks first: every session opens with an internal
+        instruction that makes the model introduce itself (see
+        :func:`backend.session.build_session`). The frontend keeps the
+        microphone muted until this reports ``greeting_done: true``, so the
+        learner only speaks after hearing the greeting. 404 once the session
+        is gone.
+        """
+        return _greeting_response(sessions, pc_id)
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:

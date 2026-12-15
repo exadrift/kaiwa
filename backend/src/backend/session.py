@@ -5,10 +5,13 @@ POSTing an SDP offer) and lives until it is torn down — either the client
 disconnects or the server shuts down.
 """
 
+import asyncio
 import dataclasses
+from pathlib import Path
 
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import LLMMessagesAppendFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -22,7 +25,9 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from .config import Settings
+from .languages import DEFAULT_LANGUAGE
 from .llm_context import summarization_config
+from .prompts import render_system_prompt
 from .services import build_services
 from .voices import Voice, list_voices
 
@@ -36,16 +41,22 @@ class Session:
     history is. The message list is mutated by the pipeline task — readers
     must snapshot it (e.g. ``list(context.messages)``) instead of iterating
     it in place.
+
+    ``greeting_done`` is set once the tutor's first reply (its greeting —
+    see :func:`build_session`) has been generated; ``GET /greeting`` reads
+    it so the frontend knows when it may enable the microphone.
     """
 
     worker: PipelineWorker
     context: LLMContext
+    greeting_done: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
 
 
-def build_session(
+async def build_session(
     settings: Settings,
     webrtc_connection: SmallWebRTCConnection,
     voice: Voice | None = None,
+    language: str | None = None,
     tts_speed: float | None = None,
     context_window_tokens: int | None = None,
 ) -> Session:
@@ -55,8 +66,17 @@ def build_session(
     :class:`~pipecat.workers.runner.WorkerRunner`, which runs it until it is
     cancelled (client disconnect or server shutdown).
 
+    The session starts with the tutor greeting the learner: the internal
+    hello prompt is queued as a message that makes the model introduce
+    itself in the conversation language, and ``Session.greeting_done`` is
+    set once that first reply has been generated.
+
     ``voice`` is the voice the client selected in the frontend (see
     :mod:`backend.voices`); when None the server falls back to its default.
+    ``language`` is the conversation language the client selected (see
+    :mod:`backend.languages`); when None the session runs in
+    :data:`~backend.languages.DEFAULT_LANGUAGE`. The language and the voice
+    fill the ``<lang>``/``<name>`` placeholders of the system prompt.
     ``tts_speed`` is the speech rate multiplier the client picked (above 1
     speaks faster); when None the TTS service runs at its default rate 1.0.
     ``context_window_tokens`` is the conversation model's context window in
@@ -79,11 +99,16 @@ def build_session(
     voice_ref = _resolve_voice_ref(settings, voice)
     if voice is not None:
         logger.info(f"[{pc_id}] TTS voice '{voice.id}' ({voice.path})")
+    if language is not None:
+        logger.info(f"[{pc_id}] Language '{language}'")
     if tts_speed is not None and tts_speed != 1.0:
         logger.info(f"[{pc_id}] TTS speed {tts_speed:g}x")
     stt, llm, tts = build_services(settings, voice_ref=voice_ref, tts_speed=tts_speed)
 
-    context = LLMContext(messages=[{"role": "system", "content": settings.system_prompt}])
+    # The system prompt is a template: its <lang>/<name> placeholders are
+    # filled with the session's language and voice clip name.
+    system_prompt = _session_prompt(settings, voice, language)
+    context = LLMContext(messages=[{"role": "system", "content": system_prompt}])
     # The user aggregator runs Silero VAD. This is what drives STT segmentation:
     # the SegmentedSTTService only flushes a transcript when it receives a
     # VADUserStoppedSpeakingFrame, which the aggregator broadcasts. Without a VAD
@@ -138,13 +163,42 @@ def build_session(
 
     worker = PipelineWorker(pipeline, name=f"session-{pc_id}")
 
+    # The tutor speaks first: queue an internal instruction that makes the
+    # model greet the learner and introduce itself in the session's language,
+    # before the learner says anything. The frame waits in the worker's push
+    # queue until the pipeline has started, then flows through the input
+    # transport and the STT service (both pass unknown frames downstream) to
+    # the user aggregator, which appends it to the context and — because
+    # run_llm is set — runs the LLM on it. The assistant's greeting is then
+    # committed to the context like any other reply, so later turns know the
+    # tutor already introduced itself.
+    hello_prompt = _hello_prompt(settings, voice, language)
+    await worker.queue_frame(
+        LLMMessagesAppendFrame(
+            messages=[{"role": "user", "content": hello_prompt}],
+            run_llm=True,
+        )
+    )
+
+    session = Session(worker=worker, context=context)
+
+    # The first assistant turn is the greeting. Once it has been generated
+    # (the aggregator commits the reply to the context before firing this
+    # event), GET /greeting reports done and the frontend opens the
+    # microphone gate. Later turns fire the event too; only the first counts.
+    @aggregators.assistant().event_handler("on_assistant_turn_stopped")
+    async def _on_assistant_turn_stopped(_aggregator, _message) -> None:
+        if not session.greeting_done.is_set():
+            session.greeting_done.set()
+            logger.info(f"[{pc_id}] Tutor greeted the learner; microphone gate open")
+
     # Tear the session down as soon as the client goes away.
     @transport.event_handler("on_client_disconnected")
     async def _on_client_disconnected(_transport: SmallWebRTCTransport, _client) -> None:
         logger.info(f"[{pc_id}] Client disconnected, tearing down session")
         await worker.cancel()
 
-    return Session(worker=worker, context=context)
+    return session
 
 
 def _resolve_voice_ref(settings: Settings, voice: Voice | None) -> str | None:
@@ -161,3 +215,48 @@ def _resolve_voice_ref(settings: Settings, voice: Voice | None) -> str | None:
         return settings.tts_voice_ref
     voices = list_voices()
     return str(voices[0].path) if voices else None
+
+
+def _session_prompt(settings: Settings, voice: Voice | None, language: str | None) -> str:
+    """Render the session's system prompt for the chosen language and voice.
+
+    Fills the template's ``<lang>`` with the conversation language (the
+    client's choice, else :data:`~backend.languages.DEFAULT_LANGUAGE`) and
+    ``<name>`` with the name of the voice clip the session uses.
+    """
+    return render_system_prompt(
+        settings.system_prompt,
+        language=language or DEFAULT_LANGUAGE,
+        name=_voice_name(settings, voice),
+    )
+
+
+def _hello_prompt(settings: Settings, voice: Voice | None, language: str | None) -> str:
+    """Render the session's internal greeting instruction.
+
+    Same template mechanism as :func:`_session_prompt`: ``<lang>`` becomes
+    the conversation language and ``<name>`` the session's voice clip name,
+    so the instruction can address the tutor by name if it wants to.
+    """
+    return render_system_prompt(
+        settings.hello_prompt,
+        language=language or DEFAULT_LANGUAGE,
+        name=_voice_name(settings, voice),
+    )
+
+
+def _voice_name(settings: Settings, voice: Voice | None) -> str | None:
+    """The ``<name>`` for the prompt: the file name of the session's voice clip.
+
+    Follows the same precedence as :func:`_resolve_voice_ref` — the client's
+    voice, then ``TTS_VOICE_REF``, then the first catalog voice — and returns
+    the clip's file name without its extension (the voice id, e.g. ``yuuko``
+    for ``yuuko.wav``). None when no clip can be resolved, which leaves the
+    ``<name>`` tag in the prompt untouched.
+    """
+    if voice is not None:
+        return voice.id
+    if settings.tts_voice_ref:
+        return Path(settings.tts_voice_ref).stem
+    voices = list_voices()
+    return voices[0].id if voices else None
