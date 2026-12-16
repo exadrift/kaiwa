@@ -1,12 +1,14 @@
-"""Rendering the prompt templates (system prompt, hello prompt).
+"""Rendering the prompt templates (system prompt, hello prompt, scenarios).
 
-The system prompt (:data:`backend.config.DEFAULT_SYSTEM_PROMPT` / the
-``SYSTEM_PROMPT`` setting) and the hello prompt
+The system prompt (the ``systemPrompt`` key of the conversation config —
+see :mod:`backend.app_config`) and the hello prompt
 (:data:`backend.config.DEFAULT_HELLO_PROMPT` / the ``HELLO_PROMPT``
 setting) are templates: ``<lang>`` marks where the conversation language
-goes and ``<name>`` where the session's voice name goes. Every session
-renders both templates with its own choices before they enter the LLM
-context, so one template serves every language and voice.
+goes and ``<name>`` where the session's voice name goes. A selected
+scenario's ``value`` is appended to the system prompt template *before*
+rendering, so its text can use the same tags. Every session renders its
+templates with its own choices before they enter the LLM context, so one
+template serves every language and voice.
 """
 
 

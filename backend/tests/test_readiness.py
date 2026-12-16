@@ -5,6 +5,7 @@ import time
 import pytest
 
 from backend import server
+from backend.app_config import AppConfig
 from backend.config import Settings
 from backend.readiness import STAGES, ReadinessChecker, StageStatus
 
@@ -189,7 +190,7 @@ async def test_readyz_endpoint(monkeypatch):
             pass
 
     monkeypatch.setattr(server, "ReadinessChecker", _FakeChecker)
-    app = server.create_app(Settings(), None, None)
+    app = server.create_app(Settings(), AppConfig(), None, None)
     routes = {route.path: route for route in app.routes if hasattr(route, "endpoint")}
     readyz = routes["/readyz"]
     assert "GET" in readyz.methods

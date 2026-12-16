@@ -1,4 +1,9 @@
-"""Application configuration loaded from environment variables (.env supported)."""
+"""Application configuration loaded from environment variables (.env supported).
+
+The conversation schema (languages, system prompt, scenarios) lives in a
+YAML file instead — see :mod:`backend.app_config`; ``CONFIG_PATH`` below
+points at it.
+"""
 
 import os
 from dataclasses import dataclass
@@ -7,20 +12,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .tts_text import REMOVAL_BEFORE, REMOVAL_MODES
-
-DEFAULT_SYSTEM_PROMPT = (
-    "You are <name>, a friendly <lang> language tutor. "
-    "Keep the conversation in <lang>, except when the learner directly asks "
-    "you a question in English. Your job is to be engaging while using simple, "
-    "natural conversational language that helps the learner get comfortable "
-    "speaking: keep the language relatively simple, at a level an N4 learner "
-    "would be comfortable with. Your goal is fluency, so focus on keeping the "
-    "conversation going: react naturally and ask follow-up questions. Keep "
-    "your sentences short and avoid long run-on paragraphs, which are hard "
-    "for the learner to follow. Make the conversation scenario-oriented; you "
-    "are not an assistant, you are a conversation partner sharing an everyday "
-    "scenario (a cafe, a park, a train station) with the learner."
-)
 
 # The internal instruction that makes the tutor speak first: queued as a
 # user-role message when a session starts, it tells the model to greet the
@@ -65,7 +56,11 @@ class Settings:
     parentheses_removal: str = REMOVAL_BEFORE
 
     # Conversation
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    # Path of the YAML conversation configuration schema (languages,
+    # system prompt, scenarios — see src/backend/app_config.py). Loaded
+    # from CONFIG_PATH; relative paths resolve from the working
+    # directory the server is started from.
+    config_path: str = "config.yaml"
     # Internal instruction that makes the tutor greet the learner first: it is
     # queued as a user-role message when a session starts, so the model
     # introduces itself in the conversation language before the learner says
@@ -77,6 +72,20 @@ class Settings:
     # history before approaching the window, so conversations can run
     # indefinitely.
     context_window_tokens: int | None = None
+
+    def prompts_missing_language_tag(self) -> tuple[str, ...]:
+        """Names of the prompt settings whose template has no ``<lang>`` tag.
+
+        The conversation-language selector (``GET /languages``) only reaches
+        a prompt through that tag — see :mod:`backend.prompts`. A template
+        without it silently ignores the selector, so ``run_server`` warns
+        about such settings at startup. The system prompt template lives in
+        the YAML config file instead (see :mod:`backend.app_config`);
+        ``run_server`` checks it separately.
+        """
+        if "<lang>" not in self.hello_prompt:
+            return ("HELLO_PROMPT",)
+        return ()
 
     @classmethod
     def from_env(cls, dotenv_path: str | Path | None = ".env") -> "Settings":
@@ -104,7 +113,7 @@ class Settings:
             parentheses_removal=_env_choice(
                 "PARENTHESES_REMOVAL", cls.parentheses_removal, REMOVAL_MODES
             ),
-            system_prompt=_env_str("SYSTEM_PROMPT", cls.system_prompt),
+            config_path=_env_str("CONFIG_PATH", cls.config_path),
             hello_prompt=_env_str("HELLO_PROMPT", cls.hello_prompt),
             context_window_tokens=_env_opt_int("CONTEXT_WINDOW_TOKENS"),
         )

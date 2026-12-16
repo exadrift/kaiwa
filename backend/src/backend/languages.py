@@ -1,20 +1,18 @@
-"""The languages a conversation can be held in.
+"""The built-in fallback conversation languages.
 
-The frontend lists them via ``GET /languages`` and sends the picked one with
-``POST /offer``; the choice fills the ``<lang>`` placeholder of the system
-prompt (see :mod:`backend.prompts`), while the session's voice clip fills
-``<name>``. Adding a language is a one-line change here — the prompt
-template takes care of the rest.
+The conversation configuration file (``config.yaml`` — see
+:mod:`backend.app_config`) is the source of truth for the languages the
+backend serves; the values here are the defaults used when the config
+file is missing. ``GET /languages`` lists them and ``POST /offer``
+accepts one; the choice fills the ``<lang>`` placeholder of the system
+prompt (see :mod:`backend.prompts`), while the session's voice clip
+fills ``<name>``. To change the served languages, edit ``config.yaml``.
 """
 
-# Languages served today, in the order the frontend lists them.
+# Languages served when no config file is loaded, in the order the
+# frontend lists them.
 LANGUAGES: tuple[str, ...] = ("Russian", "Japanese")
 
 # Language of a session whose offer picks none: the app's original focus,
-# and the level guidance (N4) in DEFAULT_SYSTEM_PROMPT is Japanese-oriented.
+# and the level guidance in the default system prompt is Japanese-oriented.
 DEFAULT_LANGUAGE: str = "Japanese"
-
-
-def is_supported(language: str) -> bool:
-    """Whether ``language`` is one of the served languages (exact match)."""
-    return language in LANGUAGES

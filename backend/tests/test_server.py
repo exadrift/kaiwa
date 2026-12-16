@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+from backend.app_config import AppConfig, Scenario
 from backend.config import Settings
 from backend.languages import DEFAULT_LANGUAGE, LANGUAGES
 from backend.server import (
@@ -14,6 +15,7 @@ from backend.server import (
     _context_response,
     _greeting_response,
     _require_language,
+    _require_scenario,
     _require_speed,
     _require_voice,
     create_app,
@@ -51,14 +53,37 @@ def test_require_speed_rejects_out_of_range(speed):
 
 
 def test_require_language_accepts_none_and_known():
-    assert _require_language(None) is None
-    for language in LANGUAGES:
-        assert _require_language(language) == language
+    config = AppConfig()
+    assert _require_language(config, None) is None
+    for language in config.languages:
+        assert _require_language(config, language) == language
 
 
 def test_require_language_rejects_unknown():
     with pytest.raises(HTTPException) as exc_info:
-        _require_language("Klingon")
+        _require_language(AppConfig(), "Klingon")
+    assert exc_info.value.status_code == 400
+
+
+def test_require_scenario_accepts_none_and_known_names():
+    config = AppConfig(scenarios=(Scenario(name="Cafe", value="Talk over coffee in <lang>."),))
+    assert _require_scenario(config, None) is None
+    assert _require_scenario(config, "Cafe") == Scenario(
+        name="Cafe", value="Talk over coffee in <lang>."
+    )
+
+
+def test_require_scenario_rejects_unknown():
+    config = AppConfig(scenarios=(Scenario(name="Cafe", value="x"),))
+    with pytest.raises(HTTPException) as exc_info:
+        _require_scenario(config, "Park")
+    assert exc_info.value.status_code == 400
+    assert "Cafe" in exc_info.value.detail
+
+
+def test_require_scenario_rejects_when_none_configured():
+    with pytest.raises(HTTPException) as exc_info:
+        _require_scenario(AppConfig(), "Cafe")
     assert exc_info.value.status_code == 400
 
 
@@ -91,7 +116,7 @@ def test_context_response_404_for_unknown_session():
 
 
 def test_context_endpoint_is_registered():
-    app = create_app(Settings(), runner=None, request_handler=None)
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
     routes = {getattr(route, "path", None): route for route in app.routes}
     assert "/context" in routes
     assert "GET" in routes["/context"].methods
@@ -112,16 +137,51 @@ def test_greeting_response_404_for_unknown_session():
 
 
 def test_greeting_endpoint_is_registered():
-    app = create_app(Settings(), runner=None, request_handler=None)
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
     routes = {getattr(route, "path", None): route for route in app.routes}
     assert "/greeting" in routes
     assert "GET" in routes["/greeting"].methods
 
 
 def test_languages_endpoint_lists_languages_and_default():
-    app = create_app(Settings(), runner=None, request_handler=None)
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
     routes = {getattr(route, "path", None): route for route in app.routes}
     assert "/languages" in routes
     assert "GET" in routes["/languages"].methods
     payload = asyncio.run(routes["/languages"].endpoint())
     assert payload == {"default_language": DEFAULT_LANGUAGE, "languages": list(LANGUAGES)}
+
+
+def test_languages_endpoint_reflects_the_config():
+    config = AppConfig(languages=("Klingon", "Ferengi"), default_language="Ferengi")
+    app = create_app(Settings(), config, runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    payload = asyncio.run(routes["/languages"].endpoint())
+    assert payload == {"default_language": "Ferengi", "languages": ["Klingon", "Ferengi"]}
+
+
+def test_scenarios_endpoint_lists_scenarios():
+    config = AppConfig(
+        scenarios=(
+            Scenario(name="Cafe", value="Talk over coffee in <lang>."),
+            Scenario(name="Park", value="Take a walk in <lang>."),
+        )
+    )
+    app = create_app(Settings(), config, runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    assert "/scenarios" in routes
+    assert "GET" in routes["/scenarios"].methods
+    payload = asyncio.run(routes["/scenarios"].endpoint())
+    assert payload == {
+        "scenarios": [
+            {"name": "Cafe", "value": "Talk over coffee in <lang>."},
+            {"name": "Park", "value": "Take a walk in <lang>."},
+        ]
+    }
+
+
+def test_scenarios_endpoint_empty_when_none_configured():
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    payload = asyncio.run(routes["/scenarios"].endpoint())
+    assert payload == {"scenarios": []}

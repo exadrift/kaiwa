@@ -20,10 +20,14 @@ The service also applies a per-session speech ``speed`` (above 1 speaks
 faster). llama.cpp's Qwen3-TTS rejects the OpenAI ``speed`` request
 parameter, so the rate is implemented as pitch-preserving time stretching of
 the synthesized audio (:mod:`backend.timestretch`) rather than a body field.
+At the default rate of 1.0 the synthesized audio is streamed to the
+transport as it arrives, like the parent service; a stretched rate must
+buffer the whole sentence before it can be time-stretched.
 """
 
 import asyncio
 import base64
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -45,6 +49,7 @@ class KaiwaTTSService(OpenAITTSService):
         *,
         voice_ref: str | Path | None = None,
         speed: float = 1.0,
+        trace_label: str = "",
         **kwargs,
     ) -> None:
         """Build the service, loading the speaker reference clip once.
@@ -60,11 +65,17 @@ class KaiwaTTSService(OpenAITTSService):
                 stretching of the synthesized audio
                 (:mod:`backend.timestretch`). 1.0 (default) leaves the audio
                 untouched.
+            trace_label: Prefix for the reply-path trace lines
+                :meth:`run_tts` logs (``Prompt passed to TTS`` /
+                ``Speech received from TTS``); the session passes its
+                ``[<pc_id>]`` tag so concurrent sessions stay distinguishable
+                (see :mod:`backend.latency_log`).
             **kwargs: Forwarded to :class:`OpenAITTSService` (api_key, base_url,
                 settings, ...).
         """
         super().__init__(**kwargs)
         self._speed = float(speed)
+        self._trace_label = trace_label
         if self._speed != 1.0:
             logger.info(
                 f"TTS speed {self._speed:g}x via post-processing time stretch "
@@ -89,9 +100,11 @@ class KaiwaTTSService(OpenAITTSService):
 
         Differences from the parent: the ``speaker_ref_b64`` extra body field
         pins the voice, and ``speed`` is deliberately *not* sent in the body
-        (the Qwen3-TTS backend rejects it) — it is applied as a
-        post-processing time stretch instead. Keep the rest in sync with the
-        parent implementation.
+        (the Qwen3-TTS backend rejects it). At the default rate of 1.0 the
+        audio is streamed chunk by chunk like the parent; a stretched rate
+        buffers the whole utterance, time-stretches it off the event loop,
+        and then emits it. Keep the rest in sync with the parent
+        implementation.
 
         Args:
             text: The text to synthesize into speech.
@@ -100,6 +113,12 @@ class KaiwaTTSService(OpenAITTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech data.
         """
+        # Reply-path trace (see backend.latency_log): the sentence handed to
+        # synthesis, and the first audio of its result. ``started`` anchors
+        # the "Speech received" latency for both delivery modes.
+        started = time.perf_counter()
+        logger.info(f"{self._trace_label}Prompt passed to TTS: {text!r}")
+
         voice = assert_given(self._settings.voice)
         if voice is None:
             yield ErrorFrame(error="OpenAI TTS voice must be specified")
@@ -146,9 +165,27 @@ class KaiwaTTSService(OpenAITTSService):
 
                 chunk_size = self.chunk_size
 
-                # Buffer the whole utterance: the time stretch below works on
-                # complete sentences, and the backend synthesizes faster than
-                # real time, so the added latency is a fraction of a second.
+                if self._speed == 1.0:
+                    # Default rate: stream audio as it arrives — the first
+                    # chunk reaches the listener while the rest of the
+                    # sentence is still being synthesized, mirroring the
+                    # parent implementation.
+                    first = True
+                    async for chunk in r.iter_bytes(chunk_size):
+                        if len(chunk) > 0:
+                            if first:
+                                first = False
+                                self._log_first_audio(chunk, started)
+                            await self.stop_ttfb_metrics()
+                            yield TTSAudioRawFrame(
+                                chunk, self.sample_rate, 1, context_id=context_id
+                            )
+                    return
+
+                # A stretched rate needs the complete utterance: buffer it,
+                # time-stretch it off the event loop, then emit in chunk_size
+                # pieces. The backend synthesizes faster than real time, so
+                # the buffering costs a fraction of a second.
                 chunks: list[bytes] = []
                 async for chunk in r.iter_bytes(chunk_size):
                     if len(chunk) > 0:
@@ -158,16 +195,36 @@ class KaiwaTTSService(OpenAITTSService):
                     return
 
                 audio = b"".join(chunks)
-                if self._speed != 1.0:
-                    # Pure-numpy work: keep it off the event loop so the VAD,
-                    # transport and the rest of the pipeline stay responsive.
-                    audio = await asyncio.to_thread(
-                        stretch_pcm, audio, self.sample_rate, self._speed
-                    )
+                # Pure-numpy work: keep it off the event loop so the VAD,
+                # transport and the rest of the pipeline stay responsive.
+                audio = await asyncio.to_thread(stretch_pcm, audio, self.sample_rate, self._speed)
+                emitted = False
                 for i in range(0, len(audio), chunk_size):
+                    if not emitted:
+                        # Stretched rate: the trace fires when the first
+                        # stretched audio reaches the pipeline — synthesis
+                        # plus stretching included, which is this mode's
+                        # real TTS-stage cost.
+                        emitted = True
+                        self._log_first_audio(audio[i : i + chunk_size], started)
                     frame = TTSAudioRawFrame(
                         audio[i : i + chunk_size], self.sample_rate, 1, context_id=context_id
                     )
                     yield frame
         except BadRequestError as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+    def _log_first_audio(self, first_chunk: bytes, started: float) -> None:
+        """Log the reply-path trace event: first audio of an utterance.
+
+        Args:
+            first_chunk: The first audio bytes handed to the pipeline.
+            started: :func:`time.perf_counter` reading at ``run_tts`` entry;
+                the elapsed milliseconds are the TTS stage's latency for
+                this utterance.
+        """
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        logger.info(
+            f"{self._trace_label}Speech received from TTS: "
+            f"first audio {len(first_chunk)} bytes, {elapsed_ms:.0f} ms after request"
+        )

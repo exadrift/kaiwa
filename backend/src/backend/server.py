@@ -24,8 +24,8 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
+from .app_config import AppConfig, Scenario, load_app_config
 from .config import Settings
-from .languages import DEFAULT_LANGUAGE, LANGUAGES, is_supported
 from .llm_context import context_usage, resolve_context_window
 from .readiness import ReadinessChecker
 from .session import Session, build_session
@@ -47,9 +47,13 @@ class OfferRequest(BaseModel):
     # omitted the server falls back to TTS_VOICE_REF or the first catalog voice.
     voice: str | None = None
     # Conversation language selected in the frontend (a value from
-    # GET /languages). Optional; when omitted the session runs in
-    # backend.languages.DEFAULT_LANGUAGE.
+    # GET /languages). Optional; when omitted the session runs in the
+    # config's default language (the first of its languages list).
     language: str | None = None
+    # Conversation scenario selected in the frontend (a name from
+    # GET /scenarios). Optional; when omitted the session runs with the
+    # plain system prompt.
+    scenario: str | None = None
     # Speech rate multiplier selected in the frontend (above 1 speaks faster).
     # Optional; 1.0/None is the native rate. Backends without a native speed
     # parameter (llama.cpp's Qwen3-TTS) are time-stretched post-synthesis.
@@ -79,19 +83,35 @@ def _require_voice(voice_id: str | None) -> Voice | None:
     return voice
 
 
-def _require_language(language: str | None) -> str | None:
+def _require_language(app_config: AppConfig, language: str | None) -> str | None:
     """Validate the requested conversation language, or reject it with a 400.
 
     ``None`` (client picked no language) is valid: the session then runs in
-    :data:`backend.languages.DEFAULT_LANGUAGE`.
+    the config's default language.
     """
     if language is None:
         return None
-    if not is_supported(language):
-        known = ", ".join(LANGUAGES)
+    if language not in app_config.languages:
+        known = ", ".join(app_config.languages)
         msg = f"Unknown language '{language}'. Known languages: {known}"
         raise HTTPException(status_code=400, detail=msg)
     return language
+
+
+def _require_scenario(app_config: AppConfig, scenario: str | None) -> Scenario | None:
+    """Resolve the requested scenario name, or reject it with a 400.
+
+    ``None`` (client picked no scenario) is valid: the session then runs
+    with the plain system prompt.
+    """
+    if scenario is None:
+        return None
+    resolved = app_config.scenario_by_name(scenario)
+    if resolved is None:
+        known = ", ".join(s.name for s in app_config.scenarios) or "(none configured)"
+        msg = f"Unknown scenario '{scenario}'. Known scenarios: {known}"
+        raise HTTPException(status_code=400, detail=msg)
+    return resolved
 
 
 def _require_speed(speed: float | None) -> float | None:
@@ -141,6 +161,7 @@ def _greeting_response(sessions: dict[str, Session], pc_id: str) -> dict[str, bo
 
 def create_app(
     settings: Settings,
+    app_config: AppConfig,
     runner: WorkerRunner,
     request_handler: SmallWebRTCRequestHandler,
 ) -> FastAPI:
@@ -186,15 +207,18 @@ def create_app(
         voice: Voice | None = None,
         speed: float | None = None,
         language: str | None = None,
+        scenario: Scenario | None = None,
     ) -> None:
         """Callback invoked by the request handler for each new WebRTC connection."""
         pc_id = webrtc_connection.pc_id
         session = await build_session(
             settings,
+            app_config,
             webrtc_connection,
             voice=voice,
             tts_speed=speed,
             language=language,
+            scenario=scenario,
             context_window_tokens=context_window_tokens,
         )
 
@@ -219,15 +243,30 @@ def create_app(
     @app.get("/languages")
     async def get_languages() -> dict[str, Any]:
         """List the conversation languages the backend serves and the default one."""
-        return {"default_language": DEFAULT_LANGUAGE, "languages": list(LANGUAGES)}
+        return {
+            "default_language": app_config.default_language,
+            "languages": list(app_config.languages),
+        }
+
+    @app.get("/scenarios")
+    async def get_scenarios() -> dict[str, Any]:
+        """List the conversation scenarios the backend offers.
+
+        The frontend fills its scenario dropdown from this: ``name`` is
+        displayed and sent back with ``POST /offer``; ``value`` is the
+        instruction the session appends to its system prompt.
+        """
+        return {"scenarios": [{"name": s.name, "value": s.value} for s in app_config.scenarios]}
 
     @app.post("/offer")
     async def offer(request: OfferRequest) -> dict[str, str]:
         """Exchange an SDP offer for an answer and start a session."""
-        # Validate before touching the SDP so a bad voice id, language or
-        # speed fails fast with a clear error instead of a broken session.
+        # Validate before touching the SDP so a bad voice id, language,
+        # scenario or speed fails fast with a clear error instead of a broken
+        # session.
         voice = _require_voice(request.voice)
-        language = _require_language(request.language)
+        language = _require_language(app_config, request.language)
+        scenario = _require_scenario(app_config, request.scenario)
         speed = _require_speed(request.speed)
 
         rtc_request = SmallWebRTCRequest(
@@ -238,7 +277,13 @@ def create_app(
         )
 
         async def on_new_connection(webrtc_connection) -> None:
-            await start_session(webrtc_connection, voice=voice, speed=speed, language=language)
+            await start_session(
+                webrtc_connection,
+                voice=voice,
+                speed=speed,
+                language=language,
+                scenario=scenario,
+            )
 
         answer = await request_handler.handle_web_request(rtc_request, on_new_connection)
         if answer is None:
@@ -315,6 +360,20 @@ async def run_server(settings: Settings) -> None:
     The runner is started with ``auto_end=False`` so it stays alive for the
     whole lifetime of the process and sessions can be added/removed freely.
     """
+    app_config = load_app_config(settings.config_path)
+    logger.info(
+        f"Conversation config '{settings.config_path}': languages "
+        f"{', '.join(app_config.languages)}, {len(app_config.scenarios)} scenarios"
+    )
+    missing = list(settings.prompts_missing_language_tag())
+    if "<lang>" not in app_config.system_prompt:
+        missing.append(f"systemPrompt ({settings.config_path})")
+    for name in missing:
+        logger.warning(
+            f"{name} has no <lang> placeholder: the conversation-language "
+            "selector will not affect it"
+        )
+
     request_handler = SmallWebRTCRequestHandler()
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
 
@@ -327,7 +386,7 @@ async def run_server(settings: Settings) -> None:
     runner_task = asyncio.create_task(runner.run(auto_end=False))
     await ready.wait()
 
-    app = create_app(settings, runner, request_handler)
+    app = create_app(settings, app_config, runner, request_handler)
     config = uvicorn.Config(
         app,
         host=settings.host,

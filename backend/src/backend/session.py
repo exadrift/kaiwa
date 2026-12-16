@@ -24,8 +24,8 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
+from .app_config import AppConfig, Scenario
 from .config import Settings
-from .languages import DEFAULT_LANGUAGE
 from .llm_context import summarization_config
 from .prompts import render_system_prompt
 from .services import build_services
@@ -54,9 +54,11 @@ class Session:
 
 async def build_session(
     settings: Settings,
+    app_config: AppConfig,
     webrtc_connection: SmallWebRTCConnection,
     voice: Voice | None = None,
     language: str | None = None,
+    scenario: Scenario | None = None,
     tts_speed: float | None = None,
     context_window_tokens: int | None = None,
 ) -> Session:
@@ -71,12 +73,18 @@ async def build_session(
     itself in the conversation language, and ``Session.greeting_done`` is
     set once that first reply has been generated.
 
+    ``settings`` and ``app_config`` carry the runtime settings and the
+    conversation configuration schema (see :mod:`backend.app_config`) — the
+    system prompt template and the default language come from there.
     ``voice`` is the voice the client selected in the frontend (see
     :mod:`backend.voices`); when None the server falls back to its default.
     ``language`` is the conversation language the client selected (see
-    :mod:`backend.languages`); when None the session runs in
-    :data:`~backend.languages.DEFAULT_LANGUAGE`. The language and the voice
-    fill the ``<lang>``/``<name>`` placeholders of the system prompt.
+    ``GET /languages``); when None the session runs in the config's default
+    language. The language and the voice fill the ``<lang>``/``<name>``
+    placeholders of the system prompt. ``scenario`` is the conversation
+    scenario the client selected (see ``GET /scenarios``); when set, its
+    value is appended to the system prompt (separated by a newline) before
+    the placeholders are filled, so the scenario text can use the same tags.
     ``tts_speed`` is the speech rate multiplier the client picked (above 1
     speaks faster); when None the TTS service runs at its default rate 1.0.
     ``context_window_tokens`` is the conversation model's context window in
@@ -101,13 +109,22 @@ async def build_session(
         logger.info(f"[{pc_id}] TTS voice '{voice.id}' ({voice.path})")
     if language is not None:
         logger.info(f"[{pc_id}] Language '{language}'")
+    if scenario is not None:
+        logger.info(f"[{pc_id}] Scenario '{scenario.name}'")
     if tts_speed is not None and tts_speed != 1.0:
         logger.info(f"[{pc_id}] TTS speed {tts_speed:g}x")
-    stt, llm, tts = build_services(settings, voice_ref=voice_ref, tts_speed=tts_speed)
+    # trace_label tags the timestamped reply-path trace (backend.latency_log):
+    # STT/LLM events are logged by handlers registered on the services, and
+    # KaiwaTTSService logs its two events under the same tag.
+    stt, llm, tts = build_services(
+        settings, voice_ref=voice_ref, tts_speed=tts_speed, trace_label=f"[{pc_id}] "
+    )
 
-    # The system prompt is a template: its <lang>/<name> placeholders are
-    # filled with the session's language and voice clip name.
-    system_prompt = _session_prompt(settings, voice, language)
+    # The system prompt is a template: the selected scenario's value is
+    # appended to it (separated by a newline) and the combined prompt's
+    # <lang>/<name> placeholders are then filled with the session's language
+    # and voice clip name.
+    system_prompt = _session_prompt(settings, app_config, voice, language, scenario)
     context = LLMContext(messages=[{"role": "system", "content": system_prompt}])
     # The user aggregator runs Silero VAD. This is what drives STT segmentation:
     # the SegmentedSTTService only flushes a transcript when it receives a
@@ -172,7 +189,7 @@ async def build_session(
     # run_llm is set — runs the LLM on it. The assistant's greeting is then
     # committed to the context like any other reply, so later turns know the
     # tutor already introduced itself.
-    hello_prompt = _hello_prompt(settings, voice, language)
+    hello_prompt = _hello_prompt(settings, app_config, voice, language)
     await worker.queue_frame(
         LLMMessagesAppendFrame(
             messages=[{"role": "user", "content": hello_prompt}],
@@ -217,21 +234,34 @@ def _resolve_voice_ref(settings: Settings, voice: Voice | None) -> str | None:
     return str(voices[0].path) if voices else None
 
 
-def _session_prompt(settings: Settings, voice: Voice | None, language: str | None) -> str:
-    """Render the session's system prompt for the chosen language and voice.
+def _session_prompt(
+    settings: Settings,
+    app_config: AppConfig,
+    voice: Voice | None,
+    language: str | None,
+    scenario: Scenario | None,
+) -> str:
+    """Render the session's system prompt for the language, voice and scenario.
 
-    Fills the template's ``<lang>`` with the conversation language (the
-    client's choice, else :data:`~backend.languages.DEFAULT_LANGUAGE`) and
-    ``<name>`` with the name of the voice clip the session uses.
+    When a scenario was selected, its value is appended to the system prompt
+    (separated by a newline) *before* rendering: the ``<lang>``/``<name>``
+    placeholders are then filled once over the combined prompt, so a
+    scenario's text can use the same tags to craft its own instructions.
+    ``<lang>`` becomes the conversation language (the client's choice, else
+    the config's default) and ``<name>`` the name of the voice clip the
+    session uses.
     """
-    return render_system_prompt(
-        settings.system_prompt,
-        language=language or DEFAULT_LANGUAGE,
-        name=_voice_name(settings, voice),
-    )
+    lang = language or app_config.default_language
+    name = _voice_name(settings, voice)
+    prompt = app_config.system_prompt
+    if scenario is not None:
+        prompt = f"{prompt}\n{scenario.value}"
+    return render_system_prompt(prompt, language=lang, name=name)
 
 
-def _hello_prompt(settings: Settings, voice: Voice | None, language: str | None) -> str:
+def _hello_prompt(
+    settings: Settings, app_config: AppConfig, voice: Voice | None, language: str | None
+) -> str:
     """Render the session's internal greeting instruction.
 
     Same template mechanism as :func:`_session_prompt`: ``<lang>`` becomes
@@ -240,7 +270,7 @@ def _hello_prompt(settings: Settings, voice: Voice | None, language: str | None)
     """
     return render_system_prompt(
         settings.hello_prompt,
-        language=language or DEFAULT_LANGUAGE,
+        language=language or app_config.default_language,
         name=_voice_name(settings, voice),
     )
 

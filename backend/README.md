@@ -38,6 +38,7 @@ when you press **Disconnect** or close the page.
 | POST   | `/candidate`  | Trickle-ICE candidates for an existing peer    |
 | GET    | `/voices`     | Selectable TTS voices (first entry is default) |
 | GET    | `/languages`  | Conversation languages + the default one       |
+| GET    | `/scenarios`  | Conversation scenarios (name + instruction)    |
 | GET    | `/healthz`    | Liveness probe + active session list           |
 | GET    | `/readyz`     | Readiness of the STT/LLM/TTS model backend     |
 | GET    | `/context`    | Context usage of a session (`?pc_id=`)         |
@@ -46,7 +47,11 @@ when you press **Disconnect** or close the page.
 
 ### Configuration
 
-All settings live in `.env` (see `.env.example`). The three pipeline stages
+Settings live in two files: `.env` (see `.env.example`) for the pipeline and
+model wiring, and `config.yaml` for the conversation configuration (languages,
+system prompt, scenarios; see "Languages" and "Scenarios" below).
+`CONFIG_PATH` overrides the location of the YAML file (default: `config.yaml`
+in the working directory). The three pipeline stages
 each take a module (short name or dotted path to a pipecat service class) and
 a model, and share `OPENAI_BASE_URL` / `OPENAI_API_KEY`:
 
@@ -68,12 +73,12 @@ TTS_VOICE=alloy
 `openai_realtime` services derive a `ws(s)://…/realtime` URL from
 `OPENAI_BASE_URL` automatically.
 
-`SYSTEM_PROMPT` sets the system prompt of the conversational model: it is
-sent as the first message of every session's LLM context, so the whole
-conversation follows it. The prompt is a template — see "Languages" below:
-`<lang>` and `<name>` are filled per session with the conversation language
-and the voice clip's name. The default is a friendly language-tutor persona;
-see `DEFAULT_SYSTEM_PROMPT` in `src/backend/config.py`.
+`config.yaml`'s `systemPrompt` sets the system prompt of the conversational
+model: it is sent as the first message of every session's LLM context, so the
+whole conversation follows it. The prompt is a template — see "Languages"
+below: `<lang>` and `<name>` are filled per session with the conversation
+language and the voice clip's name. The default is a friendly language-tutor
+persona; see `DEFAULT_SYSTEM_PROMPT` in `src/backend/app_config.py`.
 
 The tutor greets the learner first. Every session opens by queuing an
 internal instruction (`HELLO_PROMPT`, also a `<lang>`/`<name>` template)
@@ -122,17 +127,28 @@ fallback used when a client selects no voice.
 
 ### Languages
 
-`GET /languages` lists the conversation languages the backend serves (for
-now Russian and Japanese) and which one is the default; `POST /offer`
-accepts a `language` field, and the frontend renders the choice as a
-dropdown above the voice selector.
+The `languages` list in `config.yaml` defines the conversation languages the
+backend serves (for now Russian and Japanese); `GET /languages` lists them and
+which one is the default (the first entry), and `POST /offer` accepts a
+`language` field, which the frontend renders as a dropdown.
 
 The system prompt is a template filled per session: `<lang>` becomes the
 selected language and `<name>` the file name (without extension) of the
 voice clip the session uses — "You are yuuko, a friendly Japanese language
-tutor." A session whose offer picks no language runs in `DEFAULT_LANGUAGE`
-(Japanese). Adding a language is a one-line change in
-`src/backend/languages.py`; the prompt template needs no edit.
+tutor." A session whose offer picks no language runs in the first configured
+language. Adding a language is a one-line change in `config.yaml`; the prompt
+template needs no edit.
+
+### Scenarios
+
+The `scenarios` list in `config.yaml` defines optional conversation scenarios
+(e.g. "Cafe", "Park"): each entry has a `name` shown in the frontend dropdown
+and a `value` — an instruction that is appended to the system prompt
+(separated by a newline) when that scenario is selected. The `<lang>`/`<name>`
+placeholders are filled *after* the append, so a scenario's text can use the
+same tags to craft its own instructions. `GET /scenarios` lists them and
+`POST /offer` accepts a `scenario` field (the scenario name); an offer
+without one (or "None" in the frontend) runs a plain conversation.
 
 ### Speech speed
 

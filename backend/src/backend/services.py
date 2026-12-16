@@ -26,6 +26,7 @@ from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService
 
 from .config import Settings
+from .latency_log import attach_pipeline_tracing
 from .tts import KaiwaTTSService
 from .tts_text import tts_text_transformer
 
@@ -54,6 +55,7 @@ def build_services(
     *,
     voice_ref: str | Path | None = None,
     tts_speed: float | None = None,
+    trace_label: str = "",
 ) -> tuple[STTService, LLMService, TTSService]:
     """Instantiate the STT, LLM and TTS services described by ``settings``.
 
@@ -71,6 +73,12 @@ def build_services(
     :mod:`backend.tts_text` (quotation marks dropped, parenthesized readings
     resolved per ``settings.parentheses_removal``) registered as a pipecat
     text transform, so only the synthesized speech is affected.
+
+    ``trace_label`` tags the timestamped reply-path trace of this session (see
+    :mod:`backend.latency_log`): the STT/LLM event handlers are registered
+    here, and TTS services that accept a ``trace_label`` parameter (i.e.
+    :class:`~backend.tts.KaiwaTTSService`) log their two events under the
+    same tag. Services that do not accept it simply are not traced there.
     """
     stt = _build("stt", settings.stt_module, settings.stt_model, settings)
     llm = _build("llm", settings.llm_module, settings.llm_model, settings)
@@ -82,8 +90,10 @@ def build_services(
         voice=settings.tts_voice,
         voice_ref=voice_ref if voice_ref is not None else settings.tts_voice_ref,
         speed=tts_speed,
+        trace_label=trace_label,
     )
     _attach_tts_text_cleanup(tts, settings.parentheses_removal)
+    attach_pipeline_tracing(stt, llm, label=trace_label)
     return stt, llm, tts
 
 
@@ -149,6 +159,7 @@ def _build(
     voice: str | None = None,
     voice_ref: str | None = None,
     speed: float | None = None,
+    trace_label: str = "",
 ) -> Any:
     """Instantiate one service class, wiring it to the shared OpenAI backend."""
     service_cls = _resolve(stage, module)
@@ -184,6 +195,10 @@ def _build(
         kwargs["voice_ref"] = voice_ref
     if speed is not None and "speed" in params:
         kwargs["speed"] = speed
+    # The reply-path trace label (see backend.latency_log): only services
+    # that declare the parameter (KaiwaTTSService) can log under it.
+    if trace_label and "trace_label" in params:
+        kwargs["trace_label"] = trace_label
 
     return service_cls(**kwargs)
 

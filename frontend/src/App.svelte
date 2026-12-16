@@ -5,10 +5,13 @@
   let speakers = $state([]);
   let voices = $state([]);
   let languages = $state([]);
+  let scenarios = $state([]);
   let selectedMic = $state('');
   let selectedSpeaker = $state('');
   let selectedVoice = $state('');
   let selectedLanguage = $state('');
+  // Scenario: '' means no scenario (plain conversation).
+  let selectedScenario = $state('');
   // Speed slider position: -50..+50 with 0 = the default 1.0x speed, so the
   // thumb starts in the center of the track. Logarithmic mapping keeps equal
   // thumb movement equal relative change: each unit is ~1.4%, the left end is
@@ -163,6 +166,25 @@
       // Language selection is optional — the backend falls back to its
       // default language when the offer carries none.
       console.warn(`Could not load languages: ${err.message}`);
+    }
+  }
+
+  async function loadScenarios() {
+    try {
+      const response = await fetch(`${BACKEND_URL}/scenarios`);
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      scenarios = data.scenarios ?? [];
+      // Keep the persisted choice if the backend still offers it; scenarios
+      // are optional, so an unknown one resets to "None" rather than a
+      // default (the backend appends no scenario instruction then).
+      if (!scenarios.some((s) => s.name === selectedScenario)) {
+        selectedScenario = '';
+      }
+    } catch (err) {
+      // Scenario selection is optional — the backend runs a plain
+      // conversation when the offer carries none.
+      console.warn(`Could not load scenarios: ${err.message}`);
     }
   }
 
@@ -347,6 +369,7 @@
     if (typeof saved.voice === 'string' && saved.voice !== '') selectedVoice = saved.voice;
     if (typeof saved.language === 'string' && saved.language !== '')
       selectedLanguage = saved.language;
+    if (typeof saved.scenario === 'string') selectedScenario = saved.scenario;
     const step = Number(saved.speedStep);
     if (Number.isFinite(step)) {
       speedStep = Math.min(50, Math.max(-50, Math.round(step)));
@@ -364,6 +387,7 @@
           speaker: selectedSpeaker,
           voice: selectedVoice,
           language: selectedLanguage,
+          scenario: selectedScenario,
           speedStep: Number(speedStep),
         }),
       );
@@ -380,6 +404,7 @@
     void selectedSpeaker;
     void selectedVoice;
     void selectedLanguage;
+    void selectedScenario;
     void speedStep;
     saveSettings();
   });
@@ -400,6 +425,7 @@
       navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
       await loadVoices();
       await loadLanguages();
+      await loadScenarios();
       status = 'Ready';
     } catch (err) {
       status = '';
@@ -486,6 +512,7 @@
           type: pc.localDescription.type,
           voice: selectedVoice || undefined,
           language: selectedLanguage || undefined,
+          scenario: selectedScenario || undefined,
           speed: speechRate,
         }),
       });
@@ -640,6 +667,18 @@
         <select bind:value={selectedVoice} disabled={connected}>
           {#each voices as voice (voice.id)}
             <option value={voice.id}>{voice.name}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+
+    {#if scenarios.length > 0}
+      <label class="field">
+        <span>Scenario</span>
+        <select bind:value={selectedScenario} disabled={connected}>
+          <option value="">None</option>
+          {#each scenarios as scenario (scenario.name)}
+            <option value={scenario.name}>{scenario.name}</option>
           {/each}
         </select>
       </label>
