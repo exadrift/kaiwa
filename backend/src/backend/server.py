@@ -3,18 +3,23 @@
 The HTTP server is always up, but a pipecat session (a ``PipelineWorker``
 running the STT -> LLM -> TTS pipeline) is only started when a client
 initiates a WebRTC connection via ``POST /offer``. The session then lives
-until the client disconnects or the server shuts down.
+until the client disconnects or the server shuts down. Alongside the WebRTC
+audio path, ``/ws/{pc_id}`` streams a session's transcript text (final STT
+transcripts and the assistant turns with their three text variants) to the
+frontend's chat view — see :mod:`backend.chat_events`.
 """
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from loguru import logger
+from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame
 from pipecat.transports.smallwebrtc.request_handler import (
     IceCandidate,
     SmallWebRTCPatchRequest,
@@ -27,6 +32,7 @@ from pydantic import BaseModel
 from .app_config import AppConfig, Scenario, load_app_config
 from .config import Settings
 from .llm_context import context_usage, resolve_context_window
+from .prompts import explain_prompt
 from .readiness import ReadinessChecker
 from .session import Session, build_session
 from .voices import Voice, list_voices, resolve_voice
@@ -164,9 +170,15 @@ def create_app(
     app_config: AppConfig,
     runner: WorkerRunner,
     request_handler: SmallWebRTCRequestHandler,
+    sessions: dict[str, Session] | None = None,
 ) -> FastAPI:
-    """Build the FastAPI app that signals WebRTC sessions to the pipecat runner."""
-    sessions: dict[str, Session] = {}  # pc_id -> running session
+    """Build the FastAPI app that signals WebRTC sessions to the pipecat runner.
+
+    ``sessions`` maps pc_id to the running session; tests may inject their own
+    dict to drive the endpoints (including the chat WebSocket) without a
+    pipeline. When omitted the app keeps its own.
+    """
+    sessions = {} if sessions is None else sessions
     # The conversation model's context window in tokens, resolved once at
     # startup (CONTEXT_WINDOW_TOKENS, else detected from the model server —
     # see backend/llm_context.py). Sessions started before the lifespan
@@ -345,6 +357,115 @@ def create_app(
         is gone.
         """
         return _greeting_response(sessions, pc_id)
+
+    @app.websocket("/ws/{pc_id}")
+    async def chat_stream(websocket: WebSocket, pc_id: str) -> None:
+        """Stream a session's chat transcript events to the frontend.
+
+        The browser opens this right after the SDP answer, keyed by the same
+        ``pc_id`` the session is indexed under: WebRTC stays the audio path,
+        this socket is the text side channel. Every event the session's bus
+        emits — final STT transcripts, the incremental ``assistant_delta`` /
+        ``assistant_cancelled`` stream of a reply being generated, and the
+        assistant turns with their text / filtered / reading variants (see
+        :mod:`backend.chat_events` and :mod:`backend.chat_stream`) —
+        is forwarded as JSON, and the bus replays its recent history first, so
+        a mid-conversation connect (or reconnect) catches up instead of
+        starting from silence.
+
+        Two command messages drive the tutor from the chat view: ``{"type":
+        "speak", "text": "…"}`` replays a bubble — the text goes straight to
+        the TTS engine, audio only, leaving no trace in the LLM context or
+        the transcript stream — and ``{"type": "explain", "text": "…"}``
+        asks the conversational LLM what a bubble means, in English; the
+        explanation comes back through the TTS engine as a new chat event.
+        A client carries the bubble's reading variant for a replay and its
+        filtered variant for an explanation.
+
+        A client ``{"type": "end"}`` message ends the conversation: the server
+        confirms with ``{"type": "ended"}``, drops the session and cancels its
+        worker, then closes. An unknown or already-ended ``pc_id`` is closed
+        with code 4404 (after the accept, so the code reaches the client) —
+        the client tells a vanished session from a transient failure and stops
+        retrying.
+        """
+        session = sessions.get(pc_id)
+        await websocket.accept()
+        if session is None:
+            await websocket.close(code=4404)
+            return
+        logger.info(f"[{pc_id}] Chat stream connected")
+        queue = session.chat.subscribe()
+        end_requested = False
+
+        async def pump_events() -> None:
+            # Forward bus events to the socket until the client goes away; a
+            # send failure ends the pump and the receive loop below notices.
+            while True:
+                await websocket.send_json(await queue.get())
+
+        async def dispatch_command(message: dict) -> None:
+            """Run one client command (speak / explain) into the pipeline.
+
+            ``speak`` replays a past bubble: its text — the event's reading
+            variant, what the TTS engine was handed last time — is spoken
+            again as a ``TTSSpeakFrame``. ``append_to_context=False`` keeps
+            the replay audio-only: pipecat neither commits it to the LLM
+            context nor reports it as an assistant turn, so replaying a
+            bubble never duplicates it in the transcript.
+
+            ``explain`` asks the conversational LLM what a past bubble
+            means: its text — the event's filtered variant — is wrapped in
+            :func:`backend.prompts.explain_prompt` and appended as a user
+            message with ``run_llm=True``, the same mechanism as the
+            session's hello prompt (see :func:`backend.session.build_session`).
+            The explanation is generated like any reply: transformed on its
+            way through the TTS engine, committed to the context, and
+            streamed back to the chat view as a new event.
+            """
+            kind = message["type"]
+            text = message.get("text")
+            if not isinstance(text, str) or not text.strip():
+                logger.warning(f"[{pc_id}] Ignoring {kind} command without text")
+                return
+            if kind == "speak":
+                frame = TTSSpeakFrame(text, append_to_context=False)
+            else:
+                frame = LLMMessagesAppendFrame(
+                    messages=[{"role": "user", "content": explain_prompt(text)}],
+                    run_llm=True,
+                )
+            await session.worker.queue_frame(frame)
+
+        pump = asyncio.create_task(pump_events())
+        try:
+            while True:
+                try:
+                    message = await websocket.receive_json()
+                except (WebSocketDisconnect, ValueError):
+                    # Client hung up, or sent something that is not JSON.
+                    break
+                if isinstance(message, dict):
+                    kind = message.get("type")
+                    if kind == "end":
+                        end_requested = True
+                        # The client may already be gone; there is then nothing
+                        # to confirm the end to.
+                        with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                            await websocket.send_json({"type": "ended"})
+                        break
+                    if kind in ("speak", "explain"):
+                        await dispatch_command(message)
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+            session.chat.unsubscribe(queue)
+            logger.info(f"[{pc_id}] Chat stream disconnected")
+
+        if end_requested:
+            logger.info(f"[{pc_id}] Conversation ended from the client")
+            sessions.pop(pc_id, None)
+            await session.worker.cancel()
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:

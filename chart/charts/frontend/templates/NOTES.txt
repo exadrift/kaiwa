@@ -1,0 +1,5 @@
+Frontend deployed as "{{ include "frontend.fullname" . }}".
+
+It serves the Svelte bundle, which talks to the backend URL configured via
+frontend.backendUrl (the BACKEND_URL environment variable, applied at
+container startup) — see chart/README.md.

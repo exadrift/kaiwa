@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "backend.fullname" . }}
+  labels:
+    {{- include "backend.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "backend.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "backend.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: {{ .Values.hostNetwork }}
+      {{- if .Values.dnsPolicy }}
+      dnsPolicy: {{ .Values.dnsPolicy }}
+      {{- else if .Values.hostNetwork }}
+      # With hostNetwork, the default ClusterFirst would use the node's
+      # resolver and break cluster-internal DNS; ClusterFirstWithHostNet
+      # keeps both working.
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- else }}
+      dnsPolicy: ClusterFirst
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+              protocol: TCP
+            {{- range .Values.service.extraPorts }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: {{ .protocol | default "UDP" }}
+            {{- end }}
+          # Environment configuration — see backend/src/backend/config.py.
+          # Empty optional values are omitted so the backend's own defaults
+          # apply.
+          env:
+            - name: PORT
+              value: {{ .Values.port | quote }}
+            - name: LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            {{- with .Values.config.openaiBaseUrl }}
+            - name: OPENAI_BASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if or .Values.config.openaiApiKey .Values.secret.existingSecret }}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret | default (include "backend.fullname" .) }}
+                  key: {{ .Values.secret.existingSecretKey }}
+            {{- end }}
+            - name: STT_MODULE
+              value: {{ .Values.config.sttModule | quote }}
+            - name: STT_MODEL
+              value: {{ .Values.config.sttModel | quote }}
+            - name: LLM_MODULE
+              value: {{ .Values.config.llmModule | quote }}
+            - name: LLM_MODEL
+              value: {{ .Values.config.llmModel | quote }}
+            - name: TTS_MODULE
+              value: {{ .Values.config.ttsModule | quote }}
+            - name: TTS_MODEL
+              value: {{ .Values.config.ttsModel | quote }}
+            - name: TTS_VOICE
+              value: {{ .Values.config.ttsVoice | quote }}
+            - name: PARENTHESES_REMOVAL
+              value: {{ .Values.config.parenthesesRemoval | quote }}
+            {{- with .Values.config.configPath }}
+            - name: CONFIG_PATH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.helloPrompt }}
+            - name: HELLO_PROMPT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.ttsVoiceRef }}
+            - name: TTS_VOICE_REF
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.contextWindowTokens }}
+            - name: CONTEXT_WINDOW_TOKENS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- range $name, $value := .Values.config.extraEnv }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.probes.startup.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.liveness.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.readiness.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

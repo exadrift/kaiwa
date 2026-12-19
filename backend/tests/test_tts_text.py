@@ -78,6 +78,66 @@ def test_quotes_always_dropped(text, expected):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        # Emoji are stripped; the words and punctuation around them stay.
+        ("こんにちは😊", "こんにちは"),
+        ("会える🎉！", "会える！"),
+        ("Nice work!👍", "Nice work!"),
+        # Multi-codepoint emoji come out whole: ZWJ sequences, skin-tone
+        # modifiers, flags, keycap overlays.
+        ("一家族👨‍👩‍👧", "一家族"),
+        ("👍🏽", ""),
+        ("🇯🇵", ""),
+        ("1️⃣番目", "1番目"),
+        # Markdown markup is stripped: emphasis, headings, code spans.
+        ("**重要**な言葉", "重要な言葉"),
+        ("*イタリック*", "イタリック"),
+        ("## 語彙", " 語彙"),
+        ("`kanji`", "kanji"),
+        ("_emphasis_", "emphasis"),
+        # Junk and markup mixed in one reply.
+        ("こんにちは😊**世界**🌍", "こんにちは世界"),
+        # A wholly non-verbal turn cleans up to nothing (the chat bus then
+        # emits no event at all).
+        ("😊🎉✨", ""),
+    ],
+)
+def test_nonverbal_characters_stripped(text, expected):
+    assert clean_tts_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Regular punctuation, numbers and letters survive untouched.
+        ("こんにちは、世界！123abc", "こんにちは、世界！123abc"),
+        ("don't stop — 3〜5個です", "don't stop — 3〜5個です"),
+        ("○×問題に答えましょう", "○×問題に答えましょう"),
+        ("20度なら大丈夫です", "20度なら大丈夫です"),
+        ("1+1=2、3-4、5%です", "1+1=2、3-4、5%です"),
+        # The middle dot and the wave dash are punctuation, not emoji.
+        ("語彙・文法・発音", "語彙・文法・発音"),
+    ],
+)
+def test_speakable_characters_kept(text, expected):
+    assert clean_tts_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Markup between a word and its parentheses must not block the
+        # annotation from resolving.
+        ("**岡山（おかやま）**です", "おかやまです"),
+        ("「岡山（おかやま）」😊", "おかやま"),
+    ],
+)
+def test_markup_around_annotations(text, expected):
+    assert clean_tts_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         # An empty annotation carries no reading: the word stays.
         ("岡山（）", "岡山"),
         # Unclosed parentheses are left alone — nothing well-defined to resolve.
@@ -99,5 +159,6 @@ def test_unknown_mode_raises():
 async def test_transformer_cleans_text_for_the_synthesizer():
     before = tts_text_transformer(REMOVAL_BEFORE)
     assert await before("裕子（ゆうこ）", "sentence") == "ゆうこ"
+    assert await before("こんにちは😊**世界**", "sentence") == "こんにちは世界"
     inside = tts_text_transformer(REMOVAL_IN)
     assert await inside("「裕子（ゆうこ）」", "sentence") == "裕子"

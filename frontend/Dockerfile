@@ -9,17 +9,19 @@ RUN npm ci
 
 COPY . .
 
-# The backend URL is baked into the bundle at build time. Pass the public
-# URL of the backend; when unset the app falls back to http://localhost:7860:
-#   docker build --build-arg VITE_BACKEND_URL=https://backend.example.com .
-ARG VITE_BACKEND_URL
-ENV VITE_BACKEND_URL=$VITE_BACKEND_URL
-
 RUN npm run build
 
 # Serve the static bundle with nginx.
 FROM nginx:alpine
 
 COPY --from=build /app/dist /usr/share/nginx/html
+
+# Runtime configuration: the nginx entrypoint runs the scripts in
+# /docker-entrypoint.d before starting nginx. 10-runtime-config.sh
+# regenerates /usr/share/nginx/html/env.js (loaded by index.html before the
+# bundle) from the container environment — BACKEND_URL is the public address
+# browsers use to reach the backend (default http://localhost:7860):
+#   docker run -e BACKEND_URL=https://backend.example.com -p 8080:80 <image>
+COPY docker-entrypoint.d/ /docker-entrypoint.d/
 
 EXPOSE 80

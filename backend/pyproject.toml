@@ -9,6 +9,12 @@ dependencies = [
     "numpy>=2.0",
     "pipecat-ai[webrtc]>=1.18.0",
     "pyyaml>=6.0",
+    # Japanese phoneticization before TTS (backend.phonetics): the last
+    # mutually compatible SudachiPy/dictionary pair — SudachiPy 0.7 changes
+    # both the API and the dictionary binary format, and SudachiDict releases
+    # are date-versioned.
+    "sudachipy>=0.6.11,<0.7",
+    "sudachidict-core==20250129",
     "uvicorn>=0.56.0",
 ]
 

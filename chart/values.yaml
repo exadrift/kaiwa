@@ -1,0 +1,176 @@
+# Default values for the kaiwa chart.
+#
+# The two top-level keys below are passed through verbatim to the vendored
+# subcharts (charts/frontend and charts/backend): Helm merges each key's
+# value onto the subchart's own values.yaml. This parent file is the
+# documented interface — override things here, e.g.:
+#
+#   helm install kaiwa ./chart \
+#     --set backend.config.openaiBaseUrl=https://api.openai.com/v1
+#
+# or with a values file:
+#
+#   frontend:
+#     replicaCount: 2
+#   backend:
+#     config:
+#       llmModel: gpt-4.1
+#
+# Image tags default to the chart's appVersion (0.1.0). Build and push both
+# images first and point image.repository at them — see chart/README.md.
+
+frontend:
+  image:
+    # Built from frontend/Dockerfile.
+    repository: ghcr.io/example/kaiwa-frontend
+    # Empty defaults to the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  nameOverride: ""
+  fullnameOverride: ""
+  replicaCount: 1
+  # Public URL browsers use to reach the backend (signaling + WebRTC media).
+  # Applied as the BACKEND_URL environment variable and picked up at
+  # container startup — change it without rebuilding the frontend image.
+  backendUrl: http://localhost:7860
+  service:
+    # The frontend is the user-facing app: LoadBalancer by default. Use
+    # ClusterIP + an Ingress if you prefer (see README.md).
+    type: LoadBalancer
+    port: 80
+    annotations: {}
+  # nginx serving static files: tiny footprint.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  podAnnotations: {}
+  podLabels: {}
+  # Security contexts are left unset by default: the nginx:alpine entrypoint
+  # starts its master process as root to bind port 80.
+  podSecurityContext: {}
+  securityContext: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: []
+
+backend:
+  image:
+    # Built from backend/Dockerfile.
+    repository: ghcr.io/example/kaiwa-backend
+    tag: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  nameOverride: ""
+  fullnameOverride: ""
+  replicaCount: 1
+  # Port the backend listens on inside the container (also the PORT env
+  # var, the containerPort and the probe port). The Service port is
+  # independent.
+  port: 7860
+  service:
+    # The browser reaches the backend directly (its URL is baked into the
+    # frontend bundle and WebRTC media flows browser<->backend), so this
+    # Service must be reachable from outside the cluster — LoadBalancer or
+    # NodePort. See README.md ("WebRTC media reachability").
+    type: LoadBalancer
+    port: 7860
+    annotations: {}
+    # Extra container/Service ports, e.g. a fixed WebRTC UDP range:
+    #   - name: webrtc-udp
+    #     port: 7861
+    #     protocol: UDP
+    extraPorts: []
+  # Environment configuration of the backend
+  # (see backend/src/backend/config.py).
+  config:
+    logLevel: INFO
+    # OpenAI-compatible model server backing STT, LLM and TTS — set this to
+    # your deployment (e.g. https://api.openai.com/v1 or a local
+    # llama-swap). Required in practice; the default points at localhost.
+    openaiBaseUrl: ""
+    # API key for the model server. When set (and no existingSecret below),
+    # the chart creates a Secret and mounts it as OPENAI_API_KEY. Leave
+    # empty for local model servers that need no key.
+    openaiApiKey: ""
+    sttModule: openai
+    sttModel: gpt-4o-mini-transcribe
+    llmModule: openai
+    llmModel: gpt-4.1-mini
+    ttsModule: openai
+    ttsModel: gpt-4o-mini-tts
+    ttsVoice: alloy
+    # How parenthesized readings are handled before TTS synthesis: "before"
+    # (speak the reading in place of the word) or "in" (keep the word, drop
+    # the reading) — see backend/src/backend/tts_text.py.
+    parenthesesRemoval: before
+    # Path of the conversation config (languages, system prompt, scenarios).
+    # Empty keeps the image default (/app/config.yaml, baked in at build).
+    configPath: ""
+    # Optional overrides; empty/null keeps the backend's built-in defaults:
+    helloPrompt: ""
+    ttsVoiceRef: ""
+    contextWindowTokens: null
+    # Arbitrary extra environment variables (rendered as string values):
+    #   SOME_VAR: "value"
+    extraEnv: {}
+  secret:
+    # Use an existing Secret for OPENAI_API_KEY instead of creating one
+    # from config.openaiApiKey:
+    existingSecret: ""
+    # Key within that Secret (also the key of the chart-created Secret).
+    existingSecretKey: openai-api-key
+  probes:
+    # /healthz is the backend's trivial always-200 endpoint — the right
+    # target for Kubernetes probes. /readyz reports model-server warmup for
+    # the frontend UI (it also always answers 200, latches after the first
+    # success, and pauses probing during sessions), so it is deliberately
+    # not used as a probe. The startupProbe covers a cold start: the app
+    # resolves the model's context window at boot (10 s timeout, then a
+    # fallback).
+    startup:
+      enabled: true
+      path: /healthz
+      periodSeconds: 5
+      failureThreshold: 24 # up to ~2 minutes
+    liveness:
+      enabled: true
+      path: /healthz
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    readiness:
+      enabled: true
+      path: /healthz
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+  # WebRTC media uses ephemeral UDP ports negotiated through ICE. When the
+  # pod IP is not routable from browsers (most cloud clusters behind a
+  # LoadBalancer without pod-IP routing), hostNetwork: true makes the
+  # backend's ports the node's ports so ICE candidates are reachable — at
+  # the cost of port collisions on the node. See README.md.
+  hostNetwork: false
+  # DNS policy; empty resolves to ClusterFirstWithHostNet when hostNetwork
+  # is set (so cluster-internal names still resolve), ClusterFirst
+  # otherwise.
+  dnsPolicy: ""
+  # The pipeline loads onnxruntime (Silero VAD), OpenCV and soundfile and
+  # memory-maps the ~207 MB SudachiDict; the defaults below suit a single
+  # concurrent session on CPU.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: []

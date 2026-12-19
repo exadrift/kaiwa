@@ -37,3 +37,15 @@ scenarios:
       topics like price and accomodations.  this is a domestic travel agency, so all things pertain to the country
       associated with the spoken language.  Remember, you're dealing with a beginner to the language, so keep things
       short and simple, as to avoid overwhelming the learner.
+
+  - name: Postal service
+    value: >-
+      Scenario: you work at Japan Post as a clerk and a customer in the queue has just arrived at your service window.
+      Greet the customer and try to find out what they want to do.  Be professional, no need to introduce yourself by name
+      in this scenario.  Try to act like a real clerk, stick to just a brief asking what the customer needs, without enumerating
+      all the possibilities.
+
+  - name: Out for drinks
+    value: >-
+      Scenario: you are one of my closest friends and we're out having drinks together.  Discuss current events, family life, recent
+      activities, etc.

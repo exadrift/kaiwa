@@ -1,0 +1,6 @@
+Backend deployed as "{{ include "backend.fullname" . }}".
+
+The browser reaches it directly: make sure frontend.backendUrl (applied as
+the BACKEND_URL environment variable) points at this backend's public
+address, and that backend.config.openaiBaseUrl (and openaiApiKey if needed)
+are configured.

@@ -1,6 +1,6 @@
-"""Tests for the system prompt template rendering."""
+"""Tests for the prompt templates: system prompt rendering, the explain command."""
 
-from backend.prompts import render_system_prompt
+from backend.prompts import explain_prompt, render_system_prompt
 
 TEMPLATE = "You are <name>, a friendly <lang> language tutor. Keep it in <lang>."
 
@@ -26,3 +26,10 @@ def test_missing_name_keeps_the_tag():
 def test_template_without_tags_is_unchanged():
     plain = "A prompt without any placeholders."
     assert render_system_prompt(plain, language="Japanese", name="yuuko") == plain
+
+
+def test_explain_prompt_wraps_the_message():
+    assert (
+        explain_prompt("大阪は近いですか。")
+        == 'explain what "大阪は近いですか。" means, in English'
+    )

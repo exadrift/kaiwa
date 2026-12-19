@@ -9,6 +9,13 @@ Japanese replies carry two things a speech engine does not need:
 - **Quotation marks** — ``「`` ``」`` ``『`` ``』`` and double quotes carry no
   sound and are always dropped.
 
+Whatever the language, replies also carry **non-verbal characters** a speech
+engine cannot vocalize: emoji, and the markdown markup models emit for
+emphasis and structure — bold/italic asterisks, heading hashes, code
+backticks, underscore emphasis. Engines read some of that markup aloud by
+name ("asterisk", "backtick"), so it is stripped before anything else;
+regular punctuation, letters, and numbers pass through untouched.
+
 How a parenthesized annotation is resolved is the ``PARENTHESES_REMOVAL``
 setting (see :mod:`backend.config`):
 
@@ -34,6 +41,45 @@ REMOVAL_BEFORE = "before"
 REMOVAL_IN = "in"
 REMOVAL_MODES: tuple[str, ...] = (REMOVAL_BEFORE, REMOVAL_IN)
 
+# Characters a speech engine cannot vocalize, stripped before anything else:
+#
+# - emoji — the pictograph and symbol blocks below, plus the invisible glue
+#   of multi-codepoint emoji (variation selectors, the zero-width joiner,
+#   combining keycaps) and the byte-order mark models occasionally emit;
+# - markdown markup — asterisk emphasis, heading hashes, code backticks,
+#   underscore emphasis: engines read some of it aloud by name ("asterisk",
+#   "backtick").
+#
+# Everything speakable passes through: letters, numbers, regular
+# punctuation, kana, kanji, the long-vowel mark, the middle dot ・, and
+# geometric marks like the ○ of an ○× exercise.
+_NONVERBAL_RE = re.compile(
+    "["
+    # Mahjong/playing cards, enclosed alphanumerics and CJK buttons, and the
+    # regional-indicator pairs flags are built from.
+    "\U0001f000-\U0001f2ff"
+    # Pictographs: weather, animals, food, buildings, transport — plus the
+    # skin-tone modifiers that dress them up.
+    "\U0001f300-\U0001f5ff"
+    "\U0001f600-\U0001f64f"  # emoticons
+    "\U0001f680-\U0001f6ff"  # transport & map symbols
+    "\U0001f700-\U0001f7ff"  # alchemical & extended geometric shapes: colored circles & squares
+    "\U0001f900-\U0001f9ff"  # supplemental symbols & pictographs
+    "\U0001fa00-\U0001faff"  # chess symbols & pictographs extended-A
+    "\u200d"  # zero-width joiner — glues emoji sequences together
+    "\u203c\u2049\u2139\u3030\u303d\u3297\u3299"  # emoji-default symbols
+    "\u20e0-\u20e3"  # combining keycaps (the keycap-digit overlays)
+    "\u2300-\u23ff"  # miscellaneous technical: clocks & watches, media controls
+    "\u2600-\u26ff"  # miscellaneous symbols: sun, smiley, suits, note, gear
+    "\u2700-\u27bf"  # dingbats: check marks, sparkles, hearts, arrows
+    "\u2b00-\u2bff"  # arrows & symbols: star, up/down/left arrows
+    "\ufe00-\ufe0f"  # variation selectors (emoji/text presentation)
+    "\ufeff"  # byte-order mark / zero-width no-break space
+    # Markdown markup: *emphasis*, # headings, `code`, _emphasis_.
+    "*`#_"
+    "]"
+)
+
 # Quotation characters that carry no sound: always dropped. Single quotes are
 # deliberately absent — in English they are apostrophes ("don't"), not quotes.
 _QUOTE_RE = re.compile(r"[「」『』“”\"]")
@@ -58,11 +104,15 @@ _PARTICLES = "のはがをにへとでもやかで"
 
 
 def clean_tts_text(text: str, mode: str = REMOVAL_BEFORE) -> str:
-    """Rewrite ``text`` for the TTS engine: drop quotes, resolve annotations.
+    """Rewrite ``text`` for the TTS engine: strip non-verbal characters, drop
+    quotes, resolve annotations.
 
-    Quotation characters are always removed. Parenthesized annotations are
-    then resolved according to ``mode``; unclosed or nested parentheses are
-    left alone (there is nothing well-defined to resolve).
+    Emoji and markdown markup (asterisks, heading hashes, code backticks,
+    underscore emphasis) are stripped first — a speech engine cannot vocalize
+    them and often reads the markup aloud by name. Quotation characters are
+    then removed, and parenthesized annotations are resolved according to
+    ``mode``; unclosed or nested parentheses are left alone (there is nothing
+    well-defined to resolve).
 
     Args:
         text: The reply text as the LLM wrote it.
@@ -83,7 +133,10 @@ def clean_tts_text(text: str, mode: str = REMOVAL_BEFORE) -> str:
         )
         raise ValueError(msg)
 
-    # Quotes go first: 「東京」（とうきょう） only becomes resolvable once the
+    # Non-verbal characters go first: emoji or markdown between a word and
+    # its parentheses would otherwise keep the annotation from resolving.
+    text = _NONVERBAL_RE.sub("", text)
+    # Quotes too: 「東京」（とうきょう） only becomes resolvable once the
     # quotation mark between the word and the parentheses is gone.
     text = _QUOTE_RE.sub("", text)
     if mode == REMOVAL_IN:

@@ -1,6 +1,8 @@
 <script>
   import { onDestroy } from 'svelte';
 
+  import ChatView from './ChatView.svelte';
+
   let microphones = $state([]);
   let speakers = $state([]);
   let voices = $state([]);
@@ -48,7 +50,7 @@
   let contextUsage = $state(null);
   let contextTimer = null;
   /** pc_id of the connected session (from the SDP answer); null when idle. */
-  let activePcId = null;
+  let activePcId = $state(null);
   const CONTEXT_POLL_MS = 3000;
   const CONTEXT_FETCH_TIMEOUT_MS = 5000;
 
@@ -61,12 +63,11 @@
   const GREETING_POLL_MS = 600;
   const GREETING_FETCH_TIMEOUT_MS = 3000;
 
-  /** Bar fill 0–100: the history size relative to the summarization point. */
-  const contextPercent = $derived.by(() => {
-    const fraction = contextUsage?.fraction;
-    if (typeof fraction !== 'number') return 0;
-    return Math.min(100, Math.max(0, Math.round(fraction * 100)));
-  });
+  // While a session is connected the setup card gives way to the
+  // full-screen transcript view (ChatView). The peer connection id is part
+  // of the gate: without it the transcript socket has nothing to subscribe
+  // to, so the card stays (with its Stop button) as the way out.
+  const chatOpen = $derived(connected && activePcId !== null);
 
   const backendStatus = $derived.by(() => {
     if (readiness === null) return { kind: 'unknown', label: 'Checking backend…', hint: '' };
@@ -114,7 +115,11 @@
   /** @type {MediaStream | null} */
   let localStream = null;
 
-  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:7860';
+  // Runtime configuration: index.html loads /env.js, which the container's
+  // entrypoint regenerates at startup from the BACKEND_URL environment
+  // variable (docker-entrypoint.d/10-runtime-config.sh). The literal default
+  // covers the case where env.js is not served.
+  const BACKEND_URL = window.__KAIWA_CONFIG__?.backendUrl || 'http://localhost:7860';
 
   async function refreshDevices() {
     const devices = await navigator.mediaDevices.enumerateDevices();
@@ -293,12 +298,6 @@
     if (localStream) {
       for (const track of localStream.getAudioTracks()) track.enabled = enabled;
     }
-  }
-
-  /** Human-readable token count for the meter caption. */
-  function formatTokens(n) {
-    if (typeof n !== 'number') return '?';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
   }
 
   onDestroy(() => {
@@ -497,6 +496,9 @@
       pc.onconnectionstatechange = () => {
         if (pc?.connectionState === 'failed') {
           error = 'WebRTC connection failed.';
+          // The conversation is over: fall back to the setup card with the
+          // error instead of stranding the learner in the chat view.
+          stop();
         }
       };
 
@@ -522,11 +524,14 @@
       const answer = await response.json();
       await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type });
 
+      // The SDP answer carries the peer connection id — the key the backend
+      // indexes sessions by, and what GET /context, GET /greeting and the
+      // transcript WebSocket poll by. Set it before flipping `connected`:
+      // the chat view opens off both, and its transcript socket needs the
+      // id the moment it mounts.
+      activePcId = answer.pc_id ?? null;
       connected = true;
       status = 'Connected — microphone off until the tutor greets you';
-      // The SDP answer carries the peer connection id — the key the backend
-      // indexes sessions by, and what GET /context and GET /greeting poll.
-      activePcId = answer.pc_id ?? null;
       startContextPolling();
       startGreetingPolling();
     } catch (err) {
@@ -566,181 +571,157 @@
   }
 </script>
 <main>
-  <header class="page-header">
-    <h1>Kaiwa</h1>
-    <button
-      type="button"
-      class="theme-toggle"
-      onclick={toggleTheme}
-      title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-      aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-    >
-      {#if theme === 'dark'}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-        </svg>
-      {:else}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <circle cx="12" cy="12" r="4" />
-          <path
-            d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
-          />
-        </svg>
-      {/if}
-    </button>
-  </header>
-
-  <section class="panel">
-    <div class="readiness" title={backendStatus.hint || undefined}>
-      <span
-        class="dot"
-        class:ok={backendStatus.kind === 'ok'}
-        class:bad={backendStatus.kind === 'bad'}
-        class:wait={backendStatus.kind === 'wait'}
-      ></span>
-      <span class="readiness-label">Backend: {backendStatus.label}</span>
-      <span class="stages">
-        {#each STAGES as stage}
-          {@const s = readiness?.stages?.[stage]}
-          <span
-            class="stage"
-            class:ok={s?.ok === true}
-            class:bad={s?.ok === false}
-            title={stageTitle(stage)}
-          >{stage.toUpperCase()}</span>
-        {/each}
-      </span>
-    </div>
-
-    <label class="field">
-      <span>Microphone</span>
-      <select bind:value={selectedMic} disabled={connected}>
-        {#each microphones as mic (mic.deviceId)}
-          <option value={mic.deviceId}>{mic.label}</option>
-        {/each}
-      </select>
-    </label>
-
-    <label class="field">
-      <span>Speaker</span>
-      <select bind:value={selectedSpeaker} disabled={connected}>
-        {#each speakers as spk (spk.deviceId)}
-          <option value={spk.deviceId}>{spk.label}</option>
-        {/each}
-      </select>
-    </label>
-
-    {#if languages.length > 0}
-      <label class="field">
-        <span>Language</span>
-        <select bind:value={selectedLanguage} disabled={connected}>
-          {#each languages as language (language)}
-            <option value={language}>{language}</option>
-          {/each}
-        </select>
-      </label>
-    {/if}
-
-    {#if voices.length > 0}
-      <label class="field">
-        <span>Voice</span>
-        <select bind:value={selectedVoice} disabled={connected}>
-          {#each voices as voice (voice.id)}
-            <option value={voice.id}>{voice.name}</option>
-          {/each}
-        </select>
-      </label>
-    {/if}
-
-    {#if scenarios.length > 0}
-      <label class="field">
-        <span>Scenario</span>
-        <select bind:value={selectedScenario} disabled={connected}>
-          <option value="">None</option>
-          {#each scenarios as scenario (scenario.name)}
-            <option value={scenario.name}>{scenario.name}</option>
-          {/each}
-        </select>
-      </label>
-    {/if}
-
-    <label class="field">
-      <span>Speed: {speechRate.toFixed(2)}×</span>
-      <input
-        type="range"
-        min="-50"
-        max="50"
-        step="1"
-        bind:value={speedStep}
-        disabled={connected}
-      />
-    </label>
-
-    <button
-      type="button"
-      onclick={toggle}
-      disabled={starting || (!connected && !canStart)}
-      title={startHint || undefined}
-    >
-      {starting ? 'Starting…' : connected ? 'Stop' : 'Start'}
-    </button>
-  </section>
-
-  <p class="status" class:error={Boolean(error)}>{error || status}</p>
-
-  {#if connected}
-    <div
-      class="context-meter"
-      title={contextUsage?.summarize_at_tokens != null
-        ? `The oldest turns are compressed into a single summary message once the history passes ${contextUsage.summarize_at_tokens} estimated tokens (pipecat heuristic: ~4 characters per token).`
-        : undefined}
-    >
-      <div
-        class="context-bar"
-        role="progressbar"
-        aria-label="Conversation context usage"
-        aria-valuemin="0"
-        aria-valuemax="100"
-        aria-valuenow={contextPercent}
+  {#if chatOpen}
+    <ChatView
+      pcId={activePcId}
+      backendUrl={BACKEND_URL}
+      contextUsage={contextUsage}
+      greetingDone={greetingDone}
+      {error}
+      onend={stop}
+    />
+  {:else}
+    <header class="page-header">
+      <h1>Kaiwa</h1>
+      <button
+        type="button"
+        class="theme-toggle"
+        onclick={toggleTheme}
+        title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+        aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
       >
-        <div
-          class="context-fill"
-          class:warn={contextPercent >= 75 && contextPercent < 95}
-          class:full={contextPercent >= 95}
-          style:width={`${contextPercent}%`}
-        ></div>
-      </div>
-      <span class="context-numbers">
-        {#if contextUsage?.summarize_at_tokens != null}
-          Context {contextPercent}% — {formatTokens(contextUsage.estimated_tokens)} /
-          {formatTokens(contextUsage.summarize_at_tokens)} tokens
-        {:else if contextUsage}
-          Context — {formatTokens(contextUsage.estimated_tokens)} tokens (summarization off)
+        {#if theme === 'dark'}
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
         {:else}
-          Context — measuring…
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path
+              d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
+            />
+          </svg>
         {/if}
-      </span>
-    </div>
+      </button>
+    </header>
+
+    <section class="panel">
+      <div class="readiness" title={backendStatus.hint || undefined}>
+        <span
+          class="dot"
+          class:ok={backendStatus.kind === 'ok'}
+          class:bad={backendStatus.kind === 'bad'}
+          class:wait={backendStatus.kind === 'wait'}
+        ></span>
+        <span class="readiness-label">Backend: {backendStatus.label}</span>
+        <span class="stages">
+          {#each STAGES as stage}
+            {@const s = readiness?.stages?.[stage]}
+            <span
+              class="stage"
+              class:ok={s?.ok === true}
+              class:bad={s?.ok === false}
+              title={stageTitle(stage)}
+            >{stage.toUpperCase()}</span>
+          {/each}
+        </span>
+      </div>
+
+      <label class="field">
+        <span>Microphone</span>
+        <select bind:value={selectedMic} disabled={connected}>
+          {#each microphones as mic (mic.deviceId)}
+            <option value={mic.deviceId}>{mic.label}</option>
+          {/each}
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Speaker</span>
+        <select bind:value={selectedSpeaker} disabled={connected}>
+          {#each speakers as spk (spk.deviceId)}
+            <option value={spk.deviceId}>{spk.label}</option>
+          {/each}
+        </select>
+      </label>
+
+      {#if languages.length > 0}
+        <label class="field">
+          <span>Language</span>
+          <select bind:value={selectedLanguage} disabled={connected}>
+            {#each languages as language (language)}
+              <option value={language}>{language}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+
+      {#if voices.length > 0}
+        <label class="field">
+          <span>Voice</span>
+          <select bind:value={selectedVoice} disabled={connected}>
+            {#each voices as voice (voice.id)}
+              <option value={voice.id}>{voice.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+
+      {#if scenarios.length > 0}
+        <label class="field">
+          <span>Scenario</span>
+          <select bind:value={selectedScenario} disabled={connected}>
+            <option value="">None</option>
+            {#each scenarios as scenario (scenario.name)}
+              <option value={scenario.name}>{scenario.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+
+      <label class="field">
+        <span>Speed: {speechRate.toFixed(2)}×</span>
+        <input
+          type="range"
+          min="-50"
+          max="50"
+          step="1"
+          bind:value={speedStep}
+          disabled={connected}
+        />
+      </label>
+
+      <button
+        type="button"
+        onclick={toggle}
+        disabled={starting || (!connected && !canStart)}
+        title={startHint || undefined}
+      >
+        {starting ? 'Starting…' : connected ? 'Stop' : 'Start'}
+      </button>
+    </section>
+
+    <p class="status" class:error={Boolean(error)}>{error || status}</p>
   {/if}
 
   <audio bind:this={remoteAudio} autoplay></audio>
@@ -977,39 +958,5 @@
 
   .status.error {
     color: var(--bad);
-  }
-
-  .context-meter {
-    margin-top: 0.6rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-  }
-
-  .context-bar {
-    height: 0.4rem;
-    border-radius: 999px;
-    background: var(--chip-bg);
-    overflow: hidden;
-  }
-
-  .context-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--accent);
-    transition: width 0.4s ease;
-  }
-
-  .context-fill.warn {
-    background: var(--wait);
-  }
-
-  .context-fill.full {
-    background: var(--bad);
-  }
-
-  .context-numbers {
-    font-size: 0.75rem;
-    color: var(--fg-faint);
   }
 </style>

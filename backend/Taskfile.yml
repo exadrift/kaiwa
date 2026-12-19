@@ -1,5 +1,8 @@
 version: '3'
 
+vars:
+  IMAGE: kaiwa-server
+
 tasks:
   start:
     desc: Start the backend server
@@ -12,3 +15,13 @@ tasks:
       STT/LLM/TTS requests will fail to connect.
     cmds:
       - kubectl port-forward -n llama-swap svc/llama-swap 8711:8080
+  build:
+    desc: >-
+      Build the backend Docker image as kaiwa-server:VERSION. Pass the tag
+      with VERSION (e.g. `task build VERSION=1.2.3` or
+      `VERSION=1.2.3 task build`); it defaults to "local".
+    cmds:
+      # Image tag: VERSION (positional or env) when provided, "local" when
+      # not. Referenced here rather than via a `vars:` entry because go-task
+      # evaluates `vars:` without positional KEY=VALUE args.
+      - docker build -t {{.IMAGE}}:{{.VERSION | default "local"}} .

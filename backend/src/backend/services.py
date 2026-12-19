@@ -27,6 +27,7 @@ from pipecat.services.tts_service import TTSService
 
 from .config import Settings
 from .latency_log import attach_pipeline_tracing
+from .phonetics import is_japanese, phonetics_transformer
 from .tts import KaiwaTTSService
 from .tts_text import tts_text_transformer
 
@@ -56,6 +57,7 @@ def build_services(
     voice_ref: str | Path | None = None,
     tts_speed: float | None = None,
     trace_label: str = "",
+    language: str = "",
 ) -> tuple[STTService, LLMService, TTSService]:
     """Instantiate the STT, LLM and TTS services described by ``settings``.
 
@@ -72,7 +74,15 @@ def build_services(
     The TTS service also gets the reply-text cleanup of
     :mod:`backend.tts_text` (quotation marks dropped, parenthesized readings
     resolved per ``settings.parentheses_removal``) registered as a pipecat
-    text transform, so only the synthesized speech is affected.
+    text transform, so only the synthesized speech is affected. Japanese
+    sessions additionally get the phoneticization stage of
+    :mod:`backend.phonetics` registered after it: kanji words rewritten into
+    their dictionary readings as the last step before synthesis.
+
+    ``language`` is the conversation language the session runs in (the
+    client's choice, else the config's default). Only Japanese gets the
+    phoneticization transform; for any other language the reply text reaches
+    the engine as the cleanup produced it.
 
     ``trace_label`` tags the timestamped reply-path trace of this session (see
     :mod:`backend.latency_log`): the STT/LLM event handlers are registered
@@ -93,6 +103,7 @@ def build_services(
         trace_label=trace_label,
     )
     _attach_tts_text_cleanup(tts, settings.parentheses_removal)
+    _attach_tts_phonetics(tts, language, trace_label)
     attach_pipeline_tracing(stt, llm, label=trace_label)
     return stt, llm, tts
 
@@ -114,6 +125,29 @@ def _attach_tts_text_cleanup(tts: Any, mode: str) -> None:
         )
         return
     tts.add_text_transformer(tts_text_transformer(mode))
+
+
+def _attach_tts_phonetics(tts: Any, language: str, trace_label: str) -> None:
+    """Register the Japanese phoneticization stage of :mod:`backend.phonetics`.
+
+    Only Japanese sessions get the transform (:func:`is_japanese`); for any
+    other language the reply text reaches the engine untouched. Registered
+    *after* the :mod:`backend.tts_text` cleanup — pipecat applies text
+    transforms in registration order — so phoneticization is the last
+    processing step before synthesis and sees the text the cleanup produced.
+    A TTS service that is not a
+    :class:`~pipecat.services.tts_service.TTSService` cannot carry
+    transforms; warn instead of failing silently so the gap stays visible.
+    """
+    if not is_japanese(language):
+        return
+    if not hasattr(tts, "add_text_transformer"):
+        logger.warning(
+            f"TTS service {type(tts).__name__} does not support text transforms; "
+            "Japanese replies will be synthesized without phoneticization."
+        )
+        return
+    tts.add_text_transformer(phonetics_transformer(trace_label))
 
 
 def to_realtime_url(base_url: str) -> str:

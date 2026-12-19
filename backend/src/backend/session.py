@@ -11,7 +11,7 @@ from pathlib import Path
 
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.frames.frames import LLMMessagesAppendFrame, TranscriptionFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -25,8 +25,11 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from .app_config import AppConfig, Scenario
+from .chat_events import ChatEventBus, assistant_event, user_event
+from .chat_stream import ReplyStreamTracker
 from .config import Settings
 from .llm_context import summarization_config
+from .phonetics import is_japanese
 from .prompts import render_system_prompt
 from .services import build_services
 from .voices import Voice, list_voices
@@ -45,11 +48,18 @@ class Session:
     ``greeting_done`` is set once the tutor's first reply (its greeting —
     see :func:`build_session`) has been generated; ``GET /greeting`` reads
     it so the frontend knows when it may enable the microphone.
+
+    ``chat`` carries the session's transcript events (see
+    :mod:`backend.chat_events`): the pipeline emits one event per final STT
+    transcript and one per completed assistant reply, and the
+    ``/ws/{pc_id}`` WebSocket of :mod:`backend.server` streams them to the
+    frontend's chat view.
     """
 
     worker: PipelineWorker
     context: LLMContext
     greeting_done: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    chat: ChatEventBus = dataclasses.field(default_factory=ChatEventBus)
 
 
 async def build_session(
@@ -81,7 +91,9 @@ async def build_session(
     ``language`` is the conversation language the client selected (see
     ``GET /languages``); when None the session runs in the config's default
     language. The language and the voice fill the ``<lang>``/``<name>``
-    placeholders of the system prompt. ``scenario`` is the conversation
+    placeholders of the system prompt, and the language decides whether the
+    reply text is phoneticized before synthesis
+    (:mod:`backend.phonetics`). ``scenario`` is the conversation
     scenario the client selected (see ``GET /scenarios``); when set, its
     value is appended to the system prompt (separated by a newline) before
     the placeholders are filled, so the scenario text can use the same tags.
@@ -116,8 +128,17 @@ async def build_session(
     # trace_label tags the timestamped reply-path trace (backend.latency_log):
     # STT/LLM events are logged by handlers registered on the services, and
     # KaiwaTTSService logs its two events under the same tag.
+    # The effective language (the client's choice, else the config's default)
+    # decides whether the TTS text is phoneticized and which text variants the
+    # chat event stream reports.
+    effective_language = language or app_config.default_language
+    japanese = is_japanese(effective_language)
     stt, llm, tts = build_services(
-        settings, voice_ref=voice_ref, tts_speed=tts_speed, trace_label=f"[{pc_id}] "
+        settings,
+        voice_ref=voice_ref,
+        tts_speed=tts_speed,
+        trace_label=f"[{pc_id}] ",
+        language=effective_language,
     )
 
     # The system prompt is a template: the selected scenario's value is
@@ -197,17 +218,55 @@ async def build_session(
         )
     )
 
-    session = Session(worker=worker, context=context)
+    # Chat transcript stream: mirror the session's text into the event bus
+    # the frontend's chat view reads over /ws/{pc_id} (backend.chat_events).
+    # The STT side watches final transcripts only — partials are
+    # InterimTranscriptionFrame, a sibling class rather than a subclass, so
+    # the isinstance check picks up finals alone (same filter as the
+    # reply-path trace in backend.latency_log).
+    chat = ChatEventBus()
+
+    async def _on_stt_push(_service, frame) -> None:
+        if isinstance(frame, TranscriptionFrame) and frame.text.strip():
+            chat.emit(user_event(frame.text))
+
+    stt.add_event_handler("on_after_push_frame", _on_stt_push)
+
+    # Streaming reply text: the LLM service's token stream is tapped as it is
+    # pushed, so the chat view shows the tutor's words while they are being
+    # generated — long before the TTS engine speaks the aggregated sentence
+    # (see backend.chat_stream). The provisional deltas are superseded by the
+    # final assistant event when the turn stops.
+    stream = ReplyStreamTracker(chat.emit, label=f"[{pc_id}] ")
+    llm.add_event_handler("on_after_push_frame", stream.on_llm_push)
+
+    session = Session(worker=worker, context=context, chat=chat)
 
     # The first assistant turn is the greeting. Once it has been generated
     # (the aggregator commits the reply to the context before firing this
     # event), GET /greeting reports done and the frontend opens the
     # microphone gate. Later turns fire the event too; only the first counts.
+    # The same event closes the turn on the chat bus: the event carries the
+    # whole reply's three variants (text / filtered / reading) — derived from
+    # message.content, the aggregated reply as the LLM wrote it, because both
+    # transforms are pure functions of the text and so report exactly what the
+    # engine was handed.
     @aggregators.assistant().event_handler("on_assistant_turn_stopped")
-    async def _on_assistant_turn_stopped(_aggregator, _message) -> None:
+    async def _on_assistant_turn_stopped(_aggregator, message) -> None:
         if not session.greeting_done.is_set():
             session.greeting_done.set()
             logger.info(f"[{pc_id}] Tutor greeted the learner; microphone gate open")
+        event = assistant_event(
+            message.content or "",
+            removal_mode=settings.parentheses_removal,
+            japanese=japanese,
+            interrupted=message.interrupted,
+        )
+        if event is not None:
+            chat.emit(event)
+        # The final event supersedes any provisional streamed bubble: the
+        # tracker starts clean for the next response.
+        stream.turn_stopped()
 
     # Tear the session down as soon as the client goes away.
     @transport.event_handler("on_client_disconnected")

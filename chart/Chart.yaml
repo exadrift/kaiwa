@@ -1,0 +1,25 @@
+apiVersion: v2
+name: kaiwa
+description: >-
+  Kaiwa — conversational language tutor: a Svelte frontend and a pipecat
+  WebRTC voice backend (STT/LLM/TTS pipeline).
+type: application
+# Chart version. appVersion tracks the application version (backend's
+# pyproject.toml / frontend's package.json) and defaults the image tags.
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - voice
+  - webrtc
+  - language-learning
+# The frontend and backend subcharts are vendored under charts/ and declared
+# here as file:// dependencies so `helm lint` can verify them; Helm renders
+# them straight from charts/ — `helm dependency update` is not needed (and
+# would only re-copy the same directories).
+dependencies:
+  - name: frontend
+    version: 0.1.0
+    repository: file://charts/frontend
+  - name: backend
+    version: 0.1.0
+    repository: file://charts/backend

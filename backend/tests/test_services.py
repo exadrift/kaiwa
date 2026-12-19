@@ -125,6 +125,26 @@ def test_build_services_voice_ref_tts_gets_cleanup_too():
     assert len(tts._text_transforms) == 1
 
 
+def test_build_services_phonetics_only_for_japanese():
+    _stt, _llm, tts = build_services(Settings(), language="Japanese")
+    # The cleanup plus the phoneticization stage.
+    assert len(tts._text_transforms) == 2
+    _stt, _llm, tts = build_services(Settings(), language="Russian")
+    # Non-Japanese sessions keep the pipeline minimal: cleanup only.
+    assert len(tts._text_transforms) == 1
+
+
+async def test_build_services_phonetics_runs_after_cleanup():
+    _stt, _llm, tts = build_services(Settings(), language="Japanese")
+    # pipecat applies the text transforms in registration order, so the
+    # phoneticization stage sees the text the cleanup produced.
+    _cleanup_type, cleanup = tts._text_transforms[0]
+    _phonetics_type, phonetics = tts._text_transforms[1]
+    text = await cleanup("「大阪（おおさか）」は近いです。", "sentence")
+    assert text == "おおさかは近いです。"
+    assert await phonetics(text, "sentence") == "おおさかはチカイです。"
+
+
 def test_unknown_module_raises():
     settings = Settings(llm_module="nope")
     with pytest.raises(ValueError, match="Unknown LLM module"):

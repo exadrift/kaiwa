@@ -3,10 +3,12 @@
 import asyncio
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, WebSocketDisconnect
+from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 from backend.app_config import AppConfig, Scenario
+from backend.chat_events import ChatEventBus, assistant_event, user_event
 from backend.config import Settings
 from backend.languages import DEFAULT_LANGUAGE, LANGUAGES
 from backend.server import (
@@ -185,3 +187,163 @@ def test_scenarios_endpoint_empty_when_none_configured():
     routes = {getattr(route, "path", None): route for route in app.routes}
     payload = asyncio.run(routes["/scenarios"].endpoint())
     assert payload == {"scenarios": []}
+
+
+class _StubWorker:
+    """Worker stand-in: the chat socket queues command frames into it, then cancels it."""
+
+    def __init__(self):
+        self.cancellations = 0
+        self.queued = []
+
+    async def cancel(self):
+        self.cancellations += 1
+
+    async def queue_frame(self, frame):
+        self.queued.append(frame)
+
+
+class _StubWebSocket:
+    """Minimal stand-in for ``fastapi.WebSocket``.
+
+    ``incoming`` is replayed one ``receive_json`` call at a time; each call
+    yields to the event loop first so the endpoint's pump task can deliver
+    the events its queue was pre-filled with at subscribe time. An exhausted
+    stub raises ``WebSocketDisconnect``, like a client hanging up.
+    """
+
+    def __init__(self, incoming=()):
+        self._incoming = list(incoming)
+        self.sent = []
+        self.accepted = False
+        self.close_code = None
+
+    async def accept(self):
+        self.accepted = True
+
+    async def close(self, code=1000):
+        self.close_code = code
+
+    async def send_json(self, payload):
+        self.sent.append(payload)
+
+    async def receive_json(self):
+        if not self._incoming:
+            raise WebSocketDisconnect(code=1000)
+        message = self._incoming.pop(0)
+        await asyncio.sleep(0.01)  # let the pump task deliver queued events
+        return message
+
+
+def _chat_endpoint(sessions):
+    """The ``/ws/{pc_id}`` route's endpoint function, wired to ``sessions``."""
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None, sessions=sessions)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    return routes["/ws/{pc_id}"].endpoint
+
+
+def test_chat_endpoint_is_registered():
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    assert "/ws/{pc_id}" in routes
+
+
+def test_chat_endpoint_closes_unknown_session():
+    stub = _StubWebSocket()
+    asyncio.run(_chat_endpoint({})(stub, "pc-1"))
+    # Accepted first so the close code reaches the client, then hung up.
+    assert stub.accepted
+    assert stub.close_code == 4404
+    assert stub.sent == []
+
+
+def test_chat_endpoint_replays_history_and_ends_on_request():
+    bus = ChatEventBus()
+    bus.emit(user_event("こんにちは"))
+    bus.emit(assistant_event("大阪は近いですか。", removal_mode="before", japanese=True))
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]), chat=bus)
+    stub = _StubWebSocket([{"type": "end"}])
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    assert stub.accepted
+    # The bus history replayed first, then the end confirmation.
+    assert stub.sent[0] == {"type": "user", "text": "こんにちは", "seq": 0}
+    assert stub.sent[1] == {
+        "type": "assistant",
+        "text": "大阪は近いですか。",
+        "filtered": "大阪は近いですか。",
+        "reading": "オオサカはチカイですか。",
+        "interrupted": False,
+        "seq": 1,
+    }
+    assert stub.sent[-1] == {"type": "ended"}
+    assert worker.cancellations == 1
+
+
+def test_chat_endpoint_disconnect_keeps_session():
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]))
+    stub = _StubWebSocket()  # hangs up immediately
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    assert stub.accepted
+    assert worker.cancellations == 0
+
+
+def test_chat_endpoint_ignores_non_end_messages():
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]))
+    stub = _StubWebSocket([{"type": "ping"}, ["not", "a", "dict"], {"type": "end"}])
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    # Only the end message produced a confirmation.
+    assert stub.sent == [{"type": "ended"}]
+    assert worker.cancellations == 1
+
+
+def test_chat_endpoint_speak_replays_a_bubble_as_audio_only():
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]))
+    stub = _StubWebSocket([{"type": "speak", "text": "オオサカはチカイですか。"}, {"type": "end"}])
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    assert len(worker.queued) == 1
+    frame = worker.queued[0]
+    assert isinstance(frame, TTSSpeakFrame)
+    assert frame.text == "オオサカはチカイですか。"
+    # Audio only: the replay leaves no trace in the context or the transcript.
+    assert frame.append_to_context is False
+    assert stub.sent == [{"type": "ended"}]
+
+
+def test_chat_endpoint_explain_asks_the_llm_about_the_text():
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]))
+    stub = _StubWebSocket([{"type": "explain", "text": "大阪は近いですか。"}, {"type": "end"}])
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    assert len(worker.queued) == 1
+    frame = worker.queued[0]
+    assert isinstance(frame, LLMMessagesAppendFrame)
+    assert frame.messages == [
+        {"role": "user", "content": 'explain what "大阪は近いですか。" means, in English'}
+    ]
+    assert frame.run_llm is True
+    assert stub.sent == [{"type": "ended"}]
+
+
+def test_chat_endpoint_ignores_commands_without_text():
+    worker = _StubWorker()
+    session = Session(worker=worker, context=LLMContext(messages=[]))
+    stub = _StubWebSocket([{"type": "speak"}, {"type": "explain", "text": "   "}, {"type": "end"}])
+
+    asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
+
+    assert worker.queued == []
+    assert stub.sent == [{"type": "ended"}]

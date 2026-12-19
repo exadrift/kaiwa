@@ -43,6 +43,7 @@ when you press **Disconnect** or close the page.
 | GET    | `/readyz`     | Readiness of the STT/LLM/TTS model backend     |
 | GET    | `/context`    | Context usage of a session (`?pc_id=`)         |
 | GET    | `/greeting`   | Has the session's tutor greeted (`?pc_id=`)    |
+| WS     | `/ws/{pc_id}` | Transcript stream for a session (WebSocket)    |
 | GET    | `/`           | Minimal browser client                         |
 
 ### Configuration
@@ -104,11 +105,55 @@ the server offers). If detection fails the backend assumes a conservative
 8192 tokens; see `src/backend/llm_context.py`.
 
 While a session is connected the frontend polls `GET /context?pc_id=…` and
-renders the history size as a progress bar below the status line: it fills
+renders the history size as a progress bar in the chat view header: it fills
 as the conversation grows and drops back down when the oldest turns are
 summarized away at the threshold (the bar measures pipecat's own token
 estimate against that threshold, so 100% is exactly when history is
 compressed).
+
+### Transcript stream
+
+`WS /ws/{pc_id}` is the text side channel of a session: WebRTC carries the
+audio, this socket carries the transcript. The frontend opens it right after
+the SDP answer, keyed by the same `pc_id` the session is indexed under, and
+the backend forwards every chat event the session's bus emits — one per final
+STT transcript (the learner's words) and one per assistant turn:
+
+```json
+{"type": "user", "text": "…", "seq": 0}
+{"type": "assistant", "text": "…", "filtered": "…", "reading": "…", "interrupted": false, "seq": 1}
+```
+
+`text` is the reply exactly as the LLM wrote it, `filtered` is what the TTS
+engine is handed (after the non-verbal-character and parenthesized-reading
+cleanup), `reading` is the Japanese reading for Japanese sessions (equal to
+`filtered` for every other language). All three variants always travel in
+the event — which ones the client shows is purely its business; the chat
+view renders one bubble per turn and, with its debug toggle on, highlights
+the three sections inside that single bubble.
+
+Every event carries a `seq` number stamped at emit time, and the bus retains
+the recent history (500 events), so a connect or reconnect mid-conversation
+replays what already happened; the client skips replayed events by `seq`. A
+subscriber that falls too far behind drops its oldest undelivered event
+rather than stall the conversation.
+
+A client ends the conversation by sending `{"type": "end"}`: the server
+confirms with `{"type": "ended"}`, drops the session and cancels its worker,
+then closes. An unknown or already-ended `pc_id` is closed with code `4404`
+(after the accept, so the code reaches the client) — the client tells a
+vanished session apart from a transient failure and stops retrying.
+
+Two more client commands drive the chat view's per-bubble buttons.
+`{"type": "speak", "text": "…"}` replays a bubble — the text (the event's
+`reading` variant) goes straight to the TTS engine as a `TTSSpeakFrame` with
+`append_to_context=False`, so the replay is audio only: nothing enters the
+LLM context and no transcript event is emitted. `{"type": "explain", "text":
+"…"}` asks what a bubble means — the text (the event's `filtered` variant) is
+wrapped in `explain what "<text>" means, in English` and fed to the
+conversational LLM as a user message, the same mechanism as the session's
+greeting; the explanation flows back out through the TTS engine and arrives
+as a new assistant event like any other reply.
 
 ### Voices
 
@@ -179,9 +224,40 @@ an annotation is resolved:
   is spoken as おかやま.
 - `in`: the word is kept and the reading dropped — 岡山.
 
+Whatever the language, replies also carry characters a speech engine cannot
+vocalize: emoji, and the markdown markup models emit for emphasis and
+structure (`**bold**`, `## headings`, backticks, underscores). The cleanup
+strips those first — with the invisible selectors and joiners multi-codepoint
+emoji are built from — before anything else; regular punctuation, letters,
+and numbers pass through untouched, since engines would otherwise read some
+of the markup aloud by name ("asterisk", "backtick").
+
 The cleanup runs as a pipecat text transform on the TTS service, so it only
 affects what is spoken: the conversation context keeps the text as the LLM
 wrote it.
+
+### Japanese phoneticization
+
+Japanese sessions phoneticize the reply text before synthesis: every kanji
+word is replaced by its dictionary reading — 大阪は近いですか。 is spoken as
+オオサカはチカイですか。 (`src/backend/phonetics.py`). The dictionary is
+SudachiDict-core, the core edition of the Sudachi project's Japanese
+dictionary (Works Applications, Apache-2.0), reached through the SudachiPy
+analyzer: the text is segmented into dictionary words — the longest match
+wins, so compounds like 東京駅 are read as one word — and each kanji word is
+replaced greedily, left to right, by its reading. Kana, Latin letters,
+digits and punctuation pass through unchanged; digits are left to the
+engine's own number reading. The dictionary is fully local: the
+`sudachidict-core` package bundles a ~207 MB dictionary file (shipped as a
+~72 MB wheel) that SudachiPy memory-maps into the process — no network
+access at runtime, and the load is a one-time ~0.2 s on the first Japanese
+reply.
+
+The stage is the last step of the reply-text pipeline: it is registered as a
+pipecat text transform after the cleanup above, so it sees the text the
+cleanup produced, and the phoneticized version — logged as soon as the
+processing completes — is what reaches the TTS engine. Sessions in other
+languages are not affected.
 
 ### Readiness
 

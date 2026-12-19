@@ -1,5 +1,5 @@
-# Local config must never leak into the image; VITE_BACKEND_URL is passed as
-# a build argument instead.
+# Local config must never leak into the image; the backend URL is runtime
+# configuration (BACKEND_URL environment variable), never a build input.
 .env
 .env.*
 

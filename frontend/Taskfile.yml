@@ -1,7 +1,22 @@
 version: '3'
 
+vars:
+  IMAGE: kaiwa-ui
+
 tasks:
   start:
     desc: Start the frontend dev server
     cmds:
       - npm run dev
+  build:
+    desc: >-
+      Build the frontend Docker image as kaiwa-ui:VERSION. Pass the tag
+      with VERSION (e.g. `task build VERSION=1.2.3` or
+      `VERSION=1.2.3 task build`); it defaults to "local". The backend URL is
+      runtime configuration (BACKEND_URL environment variable), not a build
+      input — see chart/README.md.
+    cmds:
+      # Image tag: VERSION (positional or env) when provided, "local" when
+      # not. Referenced here rather than via a `vars:` entry because go-task
+      # evaluates `vars:` without positional KEY=VALUE args.
+      - docker build -t {{.IMAGE}}:{{.VERSION | default "local"}} .

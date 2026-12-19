@@ -1,0 +1,17 @@
+kaiwa {{ .Chart.Version }} deployed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Services:
+  frontend:  kubectl get svc -n {{ .Release.Namespace }} -l app.kubernetes.io/name=frontend
+  backend:   kubectl get svc -n {{ .Release.Namespace }} -l app.kubernetes.io/name=backend
+
+With the default LoadBalancer services, wait for their EXTERNAL-IP and open
+the frontend URL in a browser. Browsers only allow microphone access on
+https (or localhost), so put TLS in front of the frontend for real use —
+see chart/README.md.
+
+Reminders:
+  - The frontend bundle talks to the backend URL from frontend.backendUrl
+    (the BACKEND_URL environment variable, applied at container startup).
+    Point it at the backend's public address — see chart/README.md.
+  - The backend needs a model server: set backend.config.openaiBaseUrl
+    (and backend.config.openaiApiKey or backend.secret.existingSecret).

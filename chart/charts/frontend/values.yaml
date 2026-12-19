@@ -1,0 +1,57 @@
+# Default values for the frontend subchart.
+#
+# These defaults are overridden by the `frontend:` top-level key of the
+# parent chart's values.yaml (chart/values.yaml), which is the documented
+# interface — when installing the parent chart, edit the parent values, not
+# these. They exist so the subchart also works standalone.
+
+image:
+  # The frontend image is built from frontend/Dockerfile.
+  repository: ghcr.io/example/kaiwa-frontend
+  # Empty defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# References to secrets to pull the image with:
+#   - name: my-registry-credentials
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+# Public URL browsers use to reach the backend (signaling + WebRTC media).
+# Passed to the container as the BACKEND_URL environment variable; the nginx
+# entrypoint regenerates /env.js from it at startup, so the bundle picks the
+# value up at runtime — no image rebuild when the backend's address changes.
+backendUrl: http://localhost:7860
+
+service:
+  # The frontend is the user-facing app: LoadBalancer by default; use
+  # ClusterIP + an Ingress if you prefer (see chart/README.md).
+  type: LoadBalancer
+  port: 80
+  annotations: {}
+
+# nginx serving static files: tiny footprint.
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+podAnnotations: {}
+podLabels: {}
+
+# Security contexts are left unset by default: the nginx:alpine entrypoint
+# starts its master process as root to bind port 80. Set these to harden
+# the pod (switch the nginx listen port to 8080 first, then run as non-root).
+podSecurityContext: {}
+securityContext: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: []
