@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.app_config import AppConfig, Scenario
+from backend.app_config import AppConfig, Level, Scenario
 from backend.config import Settings
 from backend.session import _hello_prompt, _session_prompt, _voice_name
 from backend.voices import Voice
@@ -26,23 +26,43 @@ def empty_catalog(monkeypatch):
 
 def test_selected_language_and_voice_fill_the_tags():
     config = AppConfig(system_prompt=PROMPT)
-    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", None)
+    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", None, None)
     assert prompt == "You are yuuko, a friendly Russian language tutor."
 
 
 def test_language_falls_back_to_the_default():
     config = AppConfig(system_prompt=PROMPT)
-    prompt = _session_prompt(Settings(), config, _voice("yuuko"), None, None)
+    prompt = _session_prompt(Settings(), config, _voice("yuuko"), None, None, None)
     assert prompt == "You are yuuko, a friendly Japanese language tutor."
+
+
+def test_level_value_is_appended_to_the_prompt():
+    config = AppConfig(system_prompt=PROMPT)
+    level = Level(name="Beginner", value="Level: beginner. Speak slowly in <lang>.")
+    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", level, None)
+    assert prompt == (
+        "You are yuuko, a friendly Russian language tutor."
+        "\nLevel: beginner. Speak slowly in Russian."
+    )
 
 
 def test_scenario_value_is_appended_to_the_prompt():
     config = AppConfig(system_prompt=PROMPT)
     scenario = Scenario(name="Cafe", value="Setting: a cafe, chatting in <lang> as <name>.")
-    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", scenario)
+    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", None, scenario)
     assert prompt == (
         "You are yuuko, a friendly Russian language tutor."
         "\nSetting: a cafe, chatting in Russian as yuuko."
+    )
+
+
+def test_level_is_appended_before_the_scenario():
+    config = AppConfig(system_prompt=PROMPT)
+    level = Level(name="Beginner", value="Level: beginner.")
+    scenario = Scenario(name="Cafe", value="Setting: a cafe.")
+    prompt = _session_prompt(Settings(), config, _voice("yuuko"), "Russian", level, scenario)
+    assert prompt == (
+        "You are yuuko, a friendly Russian language tutor.\nLevel: beginner.\nSetting: a cafe."
     )
 
 
@@ -53,7 +73,7 @@ def test_voice_name_falls_back_to_tts_voice_ref():
 
 def test_unresolvable_voice_keeps_the_name_tag():
     config = AppConfig(system_prompt=PROMPT)
-    prompt = _session_prompt(Settings(), config, None, "Japanese", None)
+    prompt = _session_prompt(Settings(), config, None, "Japanese", None, None)
     assert prompt == "You are <name>, a friendly Japanese language tutor."
 
 

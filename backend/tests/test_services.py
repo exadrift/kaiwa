@@ -3,6 +3,7 @@
 import base64
 
 import pytest
+from loguru import logger
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
 from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
@@ -11,6 +12,19 @@ from backend.config import Settings
 from backend.services import SERVICE_REGISTRY, build_services, to_realtime_url
 from backend.tts import KaiwaTTSService
 from backend.voices import list_voices
+
+
+@pytest.fixture
+def lines() -> list[str]:
+    """Capture the log lines emitted during a test (message text only)."""
+    captured: list[str] = []
+    # loguru terminates each sink record with a newline; strip it so tests
+    # can compare the message text exactly.
+    sink_id = logger.add(
+        lambda m: captured.append(str(m).rstrip("\n")), level="INFO", format="{message}"
+    )
+    yield captured
+    logger.remove(sink_id)
 
 
 def test_build_services_defaults():
@@ -26,6 +40,44 @@ def test_build_services_realtime_stt():
     assert isinstance(stt, OpenAIRealtimeSTTService)
     assert isinstance(llm, OpenAILLMService)
     assert isinstance(tts, OpenAIRealtimeTTSService)
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("Japanese", "ja"),
+        ("japanese", "ja"),
+        ("Japanese (casual)", "ja"),
+        ("Chinese", "zh"),
+        ("Russian", "ru"),
+        ("English", "en"),
+    ],
+)
+def test_build_services_stt_gets_the_session_language(language, expected):
+    stt, _llm, _tts = build_services(Settings(), language=language)
+    # The transcription model is told what to listen for instead of
+    # assuming its default (English).
+    assert stt._settings.language == expected
+
+
+def test_build_services_stt_language_realtime():
+    settings = Settings(stt_module="openai_realtime")
+    stt, _llm, _tts = build_services(settings, language="Japanese")
+    assert stt._settings.language == "ja"
+
+
+def test_build_services_stt_language_default_is_english():
+    stt, _llm, _tts = build_services(Settings())
+    # No session language: the service keeps its own default.
+    assert stt._settings.language == "en"
+
+
+def test_build_services_stt_language_unmappable_keeps_default_and_warns(lines):
+    stt, _llm, _tts = build_services(Settings(), language="Klingon")
+    # An unmappable language leaves the STT service's own default (English)
+    # in place, with a warning so the gap stays visible.
+    assert stt._settings.language == "en"
+    assert any("Klingon" in line for line in lines)
 
 
 def test_build_services_dotted_path():

@@ -24,7 +24,7 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
-from .app_config import AppConfig, Scenario
+from .app_config import AppConfig, Level, Scenario
 from .chat_events import ChatEventBus, assistant_event, user_event
 from .chat_stream import ReplyStreamTracker
 from .config import Settings
@@ -54,10 +54,17 @@ class Session:
     transcript and one per completed assistant reply, and the
     ``/ws/{pc_id}`` WebSocket of :mod:`backend.server` streams them to the
     frontend's chat view.
+
+    ``system_prompt`` is the fully rendered system prompt the session's
+    tutor runs with — the config template with the level's and scenario's
+    values appended and the ``<lang>``/``<name>`` placeholders filled (see
+    :func:`_session_prompt`); ``GET /prompt`` returns it so the frontend's
+    chat view can show the learner what the tutor is instructed to do.
     """
 
     worker: PipelineWorker
     context: LLMContext
+    system_prompt: str = ""
     greeting_done: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     chat: ChatEventBus = dataclasses.field(default_factory=ChatEventBus)
 
@@ -68,6 +75,7 @@ async def build_session(
     webrtc_connection: SmallWebRTCConnection,
     voice: Voice | None = None,
     language: str | None = None,
+    level: Level | None = None,
     scenario: Scenario | None = None,
     tts_speed: float | None = None,
     context_window_tokens: int | None = None,
@@ -93,10 +101,14 @@ async def build_session(
     language. The language and the voice fill the ``<lang>``/``<name>``
     placeholders of the system prompt, and the language decides whether the
     reply text is phoneticized before synthesis
-    (:mod:`backend.phonetics`). ``scenario`` is the conversation
+    (:mod:`backend.phonetics`). ``level`` is the difficulty level the client
+    selected (see ``GET /levels``); when set, its value is appended to the
+    system prompt (separated by a newline) before the placeholders are
+    filled. ``scenario`` is the conversation
     scenario the client selected (see ``GET /scenarios``); when set, its
-    value is appended to the system prompt (separated by a newline) before
-    the placeholders are filled, so the scenario text can use the same tags.
+    value is appended to the system prompt (after the level's, separated by
+    a newline) before the placeholders are filled, so the scenario text can
+    use the same tags.
     ``tts_speed`` is the speech rate multiplier the client picked (above 1
     speaks faster); when None the TTS service runs at its default rate 1.0.
     ``context_window_tokens`` is the conversation model's context window in
@@ -121,6 +133,8 @@ async def build_session(
         logger.info(f"[{pc_id}] TTS voice '{voice.id}' ({voice.path})")
     if language is not None:
         logger.info(f"[{pc_id}] Language '{language}'")
+    if level is not None:
+        logger.info(f"[{pc_id}] Level '{level.name}'")
     if scenario is not None:
         logger.info(f"[{pc_id}] Scenario '{scenario.name}'")
     if tts_speed is not None and tts_speed != 1.0:
@@ -141,11 +155,11 @@ async def build_session(
         language=effective_language,
     )
 
-    # The system prompt is a template: the selected scenario's value is
-    # appended to it (separated by a newline) and the combined prompt's
-    # <lang>/<name> placeholders are then filled with the session's language
-    # and voice clip name.
-    system_prompt = _session_prompt(settings, app_config, voice, language, scenario)
+    # The system prompt is a template: the selected level's and scenario's
+    # values are appended to it (level first, each separated by a newline)
+    # and the combined prompt's <lang>/<name> placeholders are then filled
+    # with the session's language and voice clip name.
+    system_prompt = _session_prompt(settings, app_config, voice, language, level, scenario)
     context = LLMContext(messages=[{"role": "system", "content": system_prompt}])
     # The user aggregator runs Silero VAD. This is what drives STT segmentation:
     # the SegmentedSTTService only flushes a transcript when it receives a
@@ -240,7 +254,7 @@ async def build_session(
     stream = ReplyStreamTracker(chat.emit, label=f"[{pc_id}] ")
     llm.add_event_handler("on_after_push_frame", stream.on_llm_push)
 
-    session = Session(worker=worker, context=context, chat=chat)
+    session = Session(worker=worker, context=context, system_prompt=system_prompt, chat=chat)
 
     # The first assistant turn is the greeting. Once it has been generated
     # (the aggregator commits the reply to the context before firing this
@@ -298,14 +312,16 @@ def _session_prompt(
     app_config: AppConfig,
     voice: Voice | None,
     language: str | None,
+    level: Level | None,
     scenario: Scenario | None,
 ) -> str:
-    """Render the session's system prompt for the language, voice and scenario.
+    """Render the session's system prompt for the language, voice, level and scenario.
 
-    When a scenario was selected, its value is appended to the system prompt
-    (separated by a newline) *before* rendering: the ``<lang>``/``<name>``
-    placeholders are then filled once over the combined prompt, so a
-    scenario's text can use the same tags to craft its own instructions.
+    When a level or a scenario was selected, their values are appended to
+    the system prompt (level first, each separated by a newline) *before*
+    rendering: the ``<lang>``/``<name>`` placeholders are then filled once
+    over the combined prompt, so a level's or scenario's text can use the
+    same tags to craft its own instructions.
     ``<lang>`` becomes the conversation language (the client's choice, else
     the config's default) and ``<name>`` the name of the voice clip the
     session uses.
@@ -313,6 +329,8 @@ def _session_prompt(
     lang = language or app_config.default_language
     name = _voice_name(settings, voice)
     prompt = app_config.system_prompt
+    if level is not None:
+        prompt = f"{prompt}\n{level.value}"
     if scenario is not None:
         prompt = f"{prompt}\n{scenario.value}"
     return render_system_prompt(prompt, language=lang, name=name)

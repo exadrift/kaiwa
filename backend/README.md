@@ -38,11 +38,13 @@ when you press **Disconnect** or close the page.
 | POST   | `/candidate`  | Trickle-ICE candidates for an existing peer    |
 | GET    | `/voices`     | Selectable TTS voices (first entry is default) |
 | GET    | `/languages`  | Conversation languages + the default one       |
+| GET    | `/levels`     | Conversation difficulty levels (name + value)  |
 | GET    | `/scenarios`  | Conversation scenarios (name + instruction)    |
 | GET    | `/healthz`    | Liveness probe + active session list           |
 | GET    | `/readyz`     | Readiness of the STT/LLM/TTS model backend     |
 | GET    | `/context`    | Context usage of a session (`?pc_id=`)         |
 | GET    | `/greeting`   | Has the session's tutor greeted (`?pc_id=`)    |
+| GET    | `/prompt`     | Session's rendered system prompt (`?pc_id=`)   |
 | WS     | `/ws/{pc_id}` | Transcript stream for a session (WebSocket)    |
 | GET    | `/`           | Minimal browser client                         |
 
@@ -50,7 +52,8 @@ when you press **Disconnect** or close the page.
 
 Settings live in two files: `.env` (see `.env.example`) for the pipeline and
 model wiring, and `config.yaml` for the conversation configuration (languages,
-system prompt, scenarios; see "Languages" and "Scenarios" below).
+system prompt, levels, scenarios; see "Languages", "Levels" and "Scenarios"
+below).
 `CONFIG_PATH` overrides the location of the YAML file (default: `config.yaml`
 in the working directory). The three pipeline stages
 each take a module (short name or dotted path to a pipecat service class) and
@@ -177,12 +180,31 @@ backend serves (for now Russian and Japanese); `GET /languages` lists them and
 which one is the default (the first entry), and `POST /offer` accepts a
 `language` field, which the frontend renders as a dropdown.
 
+The selected language also guides transcription: each session passes it to
+the STT service as an ISO 639-1 language hint (`ja` for Japanese, `zh` for
+Chinese, `ru` for Russian — the name-to-code table lives in
+`src/backend/services.py`), so the speech-to-text model is told what to
+listen for instead of assuming English. A name that cannot be mapped leaves
+the STT service's default in place, with a warning in the log.
+
 The system prompt is a template filled per session: `<lang>` becomes the
 selected language and `<name>` the file name (without extension) of the
 voice clip the session uses — "You are yuuko, a friendly Japanese language
 tutor." A session whose offer picks no language runs in the first configured
 language. Adding a language is a one-line change in `config.yaml`; the prompt
 template needs no edit.
+
+### Levels
+
+The `levels` list in `config.yaml` defines optional conversation difficulty
+levels (e.g. "beginner", "student", "intermediate"): each entry has a `name`
+shown in the frontend dropdown and a `value` — an instruction that is appended
+to the system prompt (separated by a newline, before any scenario's) when that
+level is selected. The `<lang>`/`<name>` placeholders are filled *after* the
+append, so a level's text can use the same tags to craft its own instructions.
+`GET /levels` lists them and `POST /offer` accepts a `level` field (the level
+name); an offer without one (or "None" in the frontend) runs a plain
+conversation.
 
 ### Scenarios
 

@@ -8,10 +8,13 @@
   let voices = $state([]);
   let languages = $state([]);
   let scenarios = $state([]);
+  let levels = $state([]);
   let selectedMic = $state('');
   let selectedSpeaker = $state('');
   let selectedVoice = $state('');
   let selectedLanguage = $state('');
+  // Level: '' means no level (plain conversation).
+  let selectedLevel = $state('');
   // Scenario: '' means no scenario (plain conversation).
   let selectedScenario = $state('');
   // Speed slider position: -50..+50 with 0 = the default 1.0x speed, so the
@@ -171,6 +174,25 @@
       // Language selection is optional — the backend falls back to its
       // default language when the offer carries none.
       console.warn(`Could not load languages: ${err.message}`);
+    }
+  }
+
+  async function loadLevels() {
+    try {
+      const response = await fetch(`${BACKEND_URL}/levels`);
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      levels = data.levels ?? [];
+      // Keep the persisted choice if the backend still offers it; levels
+      // are optional, so an unknown one resets to "None" rather than a
+      // default (the backend appends no level instruction then).
+      if (!levels.some((l) => l.name === selectedLevel)) {
+        selectedLevel = '';
+      }
+    } catch (err) {
+      // Level selection is optional — the backend runs a plain
+      // conversation when the offer carries none.
+      console.warn(`Could not load levels: ${err.message}`);
     }
   }
 
@@ -345,10 +367,10 @@
     document.documentElement.dataset.theme = theme;
   }
 
-  // Persisted UI settings: microphone, speaker, voice, language, and speech
-  // speed are stored in localStorage on change and restored on load, so the
-  // panel comes back the way the user left it. The theme keeps its own key
-  // (above) so it can be applied before first paint.
+  // Persisted UI settings: microphone, speaker, voice, language, level,
+  // scenario, and speech speed are stored in localStorage on change and
+  // restored on load, so the panel comes back the way the user left it.
+  // The theme keeps its own key (above) so it can be applied before first paint.
   const SETTINGS_KEY = 'kaiwa-settings';
   /** True once stored settings have been read; guards against saving defaults over them. */
   let settingsRestored = false;
@@ -368,6 +390,7 @@
     if (typeof saved.voice === 'string' && saved.voice !== '') selectedVoice = saved.voice;
     if (typeof saved.language === 'string' && saved.language !== '')
       selectedLanguage = saved.language;
+    if (typeof saved.level === 'string') selectedLevel = saved.level;
     if (typeof saved.scenario === 'string') selectedScenario = saved.scenario;
     const step = Number(saved.speedStep);
     if (Number.isFinite(step)) {
@@ -386,6 +409,7 @@
           speaker: selectedSpeaker,
           voice: selectedVoice,
           language: selectedLanguage,
+          level: selectedLevel,
           scenario: selectedScenario,
           speedStep: Number(speedStep),
         }),
@@ -403,6 +427,7 @@
     void selectedSpeaker;
     void selectedVoice;
     void selectedLanguage;
+    void selectedLevel;
     void selectedScenario;
     void speedStep;
     saveSettings();
@@ -424,6 +449,7 @@
       navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
       await loadVoices();
       await loadLanguages();
+      await loadLevels();
       await loadScenarios();
       status = 'Ready';
     } catch (err) {
@@ -514,6 +540,7 @@
           type: pc.localDescription.type,
           voice: selectedVoice || undefined,
           language: selectedLanguage || undefined,
+          level: selectedLevel || undefined,
           scenario: selectedScenario || undefined,
           speed: speechRate,
         }),
@@ -682,6 +709,18 @@
           <select bind:value={selectedVoice} disabled={connected}>
             {#each voices as voice (voice.id)}
               <option value={voice.id}>{voice.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+
+      {#if levels.length > 0}
+        <label class="field">
+          <span>Level</span>
+          <select bind:value={selectedLevel} disabled={connected}>
+            <option value="">None</option>
+            {#each levels as level (level.name)}
+              <option value={level.name}>{level.name}</option>
             {/each}
           </select>
         </label>

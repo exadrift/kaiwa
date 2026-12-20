@@ -89,7 +89,7 @@ Everything lives under the two top-level keys in `chart/values.yaml`
 | `backend.resources` | 500m/512Mi → 2/2Gi | The pipeline is heavy (onnxruntime VAD, OpenCV, 207 MB SudachiDict mmap) |
 
 The conversation config (`config.yaml`: languages, system prompt,
-scenarios) is baked into the backend image at build time; `backend.config.configPath`
+levels, scenarios) is baked into the backend image at build time; `backend.config.configPath`
 can point at a different file if you mount one (e.g. via your own ConfigMap).
 
 ## WebRTC media reachability

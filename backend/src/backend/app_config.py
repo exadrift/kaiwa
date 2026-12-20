@@ -1,6 +1,6 @@
 """The conversation configuration schema, loaded from a YAML file.
 
-The schema (see ``config.yaml`` in the backend root) has three keys:
+The schema (see ``config.yaml`` in the backend root) has four keys:
 
 ``languages``
     The conversation languages the backend serves. ``GET /languages``
@@ -10,6 +10,11 @@ The schema (see ``config.yaml`` in the backend root) has three keys:
     The system prompt template sent as the first message of every
     session — the ``<lang>``/``<name>`` placeholders are filled per
     session (see :mod:`backend.prompts`).
+``levels``
+    Conversation difficulty levels the learner can pick in the
+    frontend (``GET /levels``): each entry maps a ``name`` shown in the
+    dropdown to a ``value`` — an instruction appended to the system
+    prompt when that level is selected.
 ``scenarios``
     Conversation scenarios the learner can pick in the frontend
     (``GET /scenarios``): each entry maps a ``name`` shown in the
@@ -61,6 +66,14 @@ class Scenario:
 
 
 @dataclass(frozen=True)
+class Level:
+    """One conversation difficulty level: a display name plus its prompt instruction."""
+
+    name: str
+    value: str
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """The validated conversation configuration schema."""
 
@@ -70,6 +83,8 @@ class AppConfig:
     default_language: str = DEFAULT_LANGUAGE
     # System prompt template (<lang>/<name> placeholders, see backend.prompts).
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    # Conversation difficulty levels offered by GET /levels.
+    levels: tuple[Level, ...] = ()
     # Conversation scenarios offered by GET /scenarios.
     scenarios: tuple[Scenario, ...] = ()
 
@@ -103,8 +118,13 @@ class AppConfig:
             # GET /voices uses for the default voice.
             default_language=languages[0],
             system_prompt=_system_prompt_field(data, path),
+            levels=_levels_field(data, path),
             scenarios=_scenarios_field(data, path),
         )
+
+    def level_by_name(self, name: str) -> Level | None:
+        """The level named ``name``, or None when no level has that name."""
+        return next((level for level in self.levels if level.name == name), None)
 
     def scenario_by_name(self, name: str) -> Scenario | None:
         """The scenario named ``name``, or None when no scenario has that name."""
@@ -151,6 +171,38 @@ def _system_prompt_field(data: dict[str, Any], path: Path) -> str:
         msg = f"Config file {path}: 'systemPrompt' must be a non-empty string"
         raise ValueError(msg)
     return system_prompt
+
+
+def _levels_field(data: dict[str, Any], path: Path) -> tuple[Level, ...]:
+    """Validate the ``levels`` key: a list of unique name/value mappings.
+
+    The key itself is optional — a config without levels simply
+    offers none in the frontend dropdown.
+    """
+    levels = data.get("levels", [])
+    if not isinstance(levels, list):
+        msg = f"Config file {path}: 'levels' must be a list"
+        raise ValueError(msg)
+    parsed: list[Level] = []
+    names: set[str] = set()
+    for item in levels:
+        if not isinstance(item, dict):
+            msg = f"Config file {path}: each 'levels' entry must be a mapping, got {item!r}"
+            raise ValueError(msg)
+        name = item.get("name")
+        value = item.get("value")
+        if not isinstance(name, str) or not name.strip():
+            msg = f"Config file {path}: each 'levels' entry needs a non-empty 'name', got {item!r}"
+            raise ValueError(msg)
+        if not isinstance(value, str) or not value.strip():
+            msg = f"Config file {path}: level '{name}' needs a non-empty 'value'"
+            raise ValueError(msg)
+        if name in names:
+            msg = f"Config file {path}: duplicate level name '{name}'"
+            raise ValueError(msg)
+        names.add(name)
+        parsed.append(Level(name=name, value=value))
+    return tuple(parsed)
 
 
 def _scenarios_field(data: dict[str, Any], path: Path) -> tuple[Scenario, ...]:

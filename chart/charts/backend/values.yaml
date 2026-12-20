@@ -62,7 +62,7 @@ config:
   # (speak the reading in place of the word) or "in" (keep the word, drop
   # the reading) — see backend/src/backend/tts_text.py.
   parenthesesRemoval: before
-  # Path of the conversation config (languages, system prompt, scenarios).
+  # Path of the conversation config (languages, system prompt, levels, scenarios).
   # Empty keeps the image default (/app/config.yaml, baked in at build).
   configPath: ""
   # Optional overrides; empty/null keeps the backend's built-in defaults:

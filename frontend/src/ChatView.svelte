@@ -29,6 +29,12 @@
    * again — audio only, no new transcript event — and explain (`explain`)
    * sends the `filtered` text and the tutor answers what it means, in
    * English, as a new turn.
+ *
+ * A footer button opens the session's rendered system prompt (`GET
+ * /prompt` — the config template with the level's and scenario's values
+ * appended and the placeholders filled) in an overlay. The overlay is
+ * purely visual: the conversation keeps running underneath, and Esc, the
+ * close button or a click outside dismisses it.
    *
    * The socket survives transient backend hiccups with a bounded number of
    * reconnects — the bus replays its retained history and the `seq` stamps
@@ -75,12 +81,21 @@
   let atBottom = $state(true);
   /** True between a dropped socket and its reconnect (or the final give-up). */
   let linkDown = $state(false);
+  /** System prompt overlay (GET /prompt): the open flag, the fetched
+   *  prompt and the fetch's loading/error state. */
+  let showPrompt = $state(false);
+  /** @type {string} */
+  let promptText = $state('');
+  let promptLoading = $state(false);
+  let promptError = $state(false);
 
   /** @type {HTMLElement | undefined} */
   let scrollEl = $state(undefined);
 
   const RECONNECT_DELAY_MS = 1500;
   const MAX_RECONNECT_ATTEMPTS = 5;
+  /** Timeout for the system prompt fetch (GET /prompt). */
+  const PROMPT_FETCH_TIMEOUT_MS = 5000;
   /** Distance from the bottom (px) that still counts as "at the bottom". */
   const BOTTOM_THRESHOLD_PX = 60;
 
@@ -268,6 +283,42 @@
     }
   }
 
+  /**
+   * Open the system prompt overlay, fetching the session's rendered prompt
+   * (GET /prompt) on first use. The prompt is fixed for the whole session,
+   * so a successful fetch is cached; a failed one is retried the next time
+   * the overlay opens. The overlay never pauses the conversation — audio
+   * and the transcript socket keep running underneath.
+   */
+  async function openPrompt() {
+    showPrompt = true;
+    promptError = false;
+    if (promptText) return;
+    promptLoading = true;
+    try {
+      const base = backendUrl.replace(/\/+$/, '');
+      const response = await fetch(`${base}/prompt?pc_id=${encodeURIComponent(pcId)}`, {
+        signal: AbortSignal.timeout(PROMPT_FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const data = await response.json();
+      promptText = typeof data?.system_prompt === 'string' ? data.system_prompt : '';
+    } catch {
+      promptError = true;
+    } finally {
+      promptLoading = false;
+    }
+  }
+
+  function closePrompt() {
+    showPrompt = false;
+  }
+
+  /** Esc closes the system prompt overlay (the backdrop and × button do too). */
+  function onWindowKeydown(event) {
+    if (event.key === 'Escape' && showPrompt) closePrompt();
+  }
+
   // Follow new messages only while the reader is at the bottom — scrolling up
   // for context must never be yanked back down. Re-runs when the variant
   // toggles change the bubble heights, too, so the view stays pinned. A
@@ -295,6 +346,11 @@
     lastSeq = -1;
     messages = [];
     linkDown = false;
+    // A different session id means a different conversation — and a
+    // different system prompt, so drop any cached one.
+    showPrompt = false;
+    promptText = '';
+    promptError = false;
     connect();
     return () => {
       finished = true;
@@ -313,6 +369,8 @@
     finished = true;
   });
 </script>
+<svelte:window onkeydown={onWindowKeydown} />
+
 <div class="chat">
   <header class="chat-header">
     <div class="chat-header-top">
@@ -476,6 +534,31 @@
       <button
         type="button"
         class="icon-toggle"
+        class:on={showPrompt}
+        onclick={openPrompt}
+        title="System prompt — see what the tutor is instructed to do"
+        aria-label="Show the system prompt"
+      >
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+          <line x1="16" y1="13" x2="8" y2="13" />
+          <line x1="16" y1="17" x2="8" y2="17" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="icon-toggle"
         class:on={debug}
         onclick={() => (debug = !debug)}
         title="Debug: compare the text variants"
@@ -572,6 +655,54 @@
       End
     </button>
   </footer>
+
+  {#if showPrompt}
+    <!-- System prompt overlay: purely visual — the conversation (audio and
+         transcript socket) keeps running underneath. The backdrop button
+         closes it on an outside click; Esc and the × button do too. -->
+    <button
+      type="button"
+      class="prompt-backdrop"
+      onclick={closePrompt}
+      aria-label="Close the system prompt"
+      tabindex="-1"
+    ></button>
+    <div class="prompt-overlay" role="dialog" aria-modal="true" aria-label="System prompt">
+      <div class="prompt-head">
+        <h2>System prompt</h2>
+        <button
+          type="button"
+          class="prompt-close"
+          onclick={closePrompt}
+          autofocus
+          aria-label="Close the system prompt"
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      {#if promptLoading}
+        <p class="prompt-note">Loading…</p>
+      {:else if promptError}
+        <p class="prompt-note error">Could not load the system prompt.</p>
+      {:else}
+        <pre class="prompt-text">{promptText}</pre>
+      {/if}
+      <p class="prompt-hint">Press Esc or click outside to close — the conversation keeps running.</p>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -891,5 +1022,100 @@
 
   .end:hover {
     background: var(--chip-bad-bg);
+  }
+
+  /* System prompt overlay: a dimmed backdrop over the (still running)
+     conversation and a centered panel with the rendered prompt. Purely
+     visual — audio and the transcript socket keep running underneath. */
+  .prompt-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    padding: 0;
+    border: 0;
+    background: rgb(0 0 0 / 0.45);
+    cursor: pointer;
+  }
+
+  .prompt-overlay {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 11;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    width: min(42rem, calc(100vw - 2rem));
+    max-height: 80vh;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--border);
+    border-radius: 0.75rem;
+    background: var(--panel);
+    box-shadow: var(--panel-shadow);
+  }
+
+  .prompt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .prompt-head h2 {
+    margin: 0;
+    font-size: 1rem;
+  }
+
+  .prompt-close {
+    display: grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border: 1px solid var(--control-border);
+    border-radius: 0.5rem;
+    background: var(--control-bg);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+
+  .prompt-close:hover {
+    color: var(--fg);
+    border-color: var(--fg-faint);
+  }
+
+  /* The prompt is prose, so it keeps the app's font; long lines wrap and
+     the panel scrolls once the prompt outgrows 80vh. */
+  .prompt-text {
+    margin: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 0.7rem 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: inherit;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+
+  .prompt-note {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--fg-muted);
+  }
+
+  .prompt-note.error {
+    color: var(--bad);
+  }
+
+  .prompt-hint {
+    margin: 0;
+    font-size: 0.7rem;
+    color: var(--fg-faint);
   }
 </style>

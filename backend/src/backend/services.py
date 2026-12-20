@@ -13,6 +13,7 @@ derive a ``ws(s)://...`` URL from the HTTP base URL automatically.
 
 import dataclasses
 import inspect
+import re
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTServi
 from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
 from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService
+from pipecat.transcriptions.language import Language
 
 from .config import Settings
 from .latency_log import attach_pipeline_tracing
@@ -49,6 +51,53 @@ SERVICE_REGISTRY: dict[str, dict[str, type]] = {
         "openai_voice_ref": KaiwaTTSService,
     },
 }
+
+# English language names (as written in config.yaml's ``languages``) mapped to
+# the ISO 639-1 codes the transcription APIs expect. A name is matched on whole
+# words, case-insensitively, so a variant such as "Japanese (casual)" resolves
+# like its base language — the leniency :func:`backend.phonetics.is_japanese`
+# applies — while "Malayalam" is not captured by "malay".
+_LANGUAGE_CODES: dict[str, str] = {
+    "arabic": "ar",
+    "chinese": "zh",
+    "czech": "cs",
+    "danish": "da",
+    "dutch": "nl",
+    "english": "en",
+    "finnish": "fi",
+    "french": "fr",
+    "german": "de",
+    "greek": "el",
+    "hindi": "hi",
+    "hungarian": "hu",
+    "indonesian": "id",
+    "italian": "it",
+    "japanese": "ja",
+    "korean": "ko",
+    "malay": "ms",
+    "norwegian": "no",
+    "polish": "pl",
+    "portuguese": "pt",
+    "romanian": "ro",
+    "russian": "ru",
+    "slovak": "sk",
+    "slovenian": "sl",
+    "spanish": "es",
+    "swedish": "sv",
+    "tagalog": "tl",
+    "thai": "th",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "vietnamese": "vi",
+}
+
+
+def _stt_language_code(language: str) -> str | None:
+    """The ISO 639-1 code for a conversation language name, if it is known."""
+    for name, code in _LANGUAGE_CODES.items():
+        if re.search(rf"\b{re.escape(name)}\b", language, re.IGNORECASE):
+            return code
+    return None
 
 
 def build_services(
@@ -80,9 +129,12 @@ def build_services(
     their dictionary readings as the last step before synthesis.
 
     ``language`` is the conversation language the session runs in (the
-    client's choice, else the config's default). Only Japanese gets the
-    phoneticization transform; for any other language the reply text reaches
-    the engine as the cleanup produced it.
+    client's choice, else the config's default). It also becomes the STT
+    service's language hint — the session language as an ISO 639-1 code — so
+    the transcription model is told what to listen for instead of assuming
+    its default (English). Only Japanese gets the phoneticization transform;
+    for any other language the reply text reaches the engine as the cleanup
+    produced it.
 
     ``trace_label`` tags the timestamped reply-path trace of this session (see
     :mod:`backend.latency_log`): the STT/LLM event handlers are registered
@@ -90,7 +142,7 @@ def build_services(
     :class:`~backend.tts.KaiwaTTSService`) log their two events under the
     same tag. Services that do not accept it simply are not traced there.
     """
-    stt = _build("stt", settings.stt_module, settings.stt_model, settings)
+    stt = _build("stt", settings.stt_module, settings.stt_model, settings, language=language)
     llm = _build("llm", settings.llm_module, settings.llm_model, settings)
     tts = _build(
         "tts",
@@ -193,6 +245,7 @@ def _build(
     voice: str | None = None,
     voice_ref: str | None = None,
     speed: float | None = None,
+    language: str = "",
     trace_label: str = "",
 ) -> Any:
     """Instantiate one service class, wiring it to the shared OpenAI backend."""
@@ -221,6 +274,20 @@ def _build(
     # parameter). Otherwise fall back to the Settings dataclass field.
     if speed is not None and "speed" not in params and "speed" in setting_fields:
         setting_kwargs["speed"] = speed
+    # STT language hint: the session's language as an ISO 639-1 code, so the
+    # transcription model is told what to listen for instead of falling back
+    # to its default (OpenAI's STT assumes English). Every pipecat STT
+    # settings dataclass declares a ``language`` field; a service without one
+    # simply keeps its default.
+    if language:
+        code = _stt_language_code(language)
+        if code is None:
+            logger.warning(
+                f"Cannot map conversation language '{language}' to an STT "
+                "language hint; transcription keeps the STT service's default."
+            )
+        elif "language" in setting_fields:
+            setting_kwargs["language"] = Language(code)
     if setting_kwargs and settings_cls is not None:
         kwargs["settings"] = settings_cls(**setting_kwargs)
     elif model and "model" in params:

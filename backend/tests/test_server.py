@@ -7,7 +7,7 @@ from fastapi import HTTPException, WebSocketDisconnect
 from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 
-from backend.app_config import AppConfig, Scenario
+from backend.app_config import AppConfig, Level, Scenario
 from backend.chat_events import ChatEventBus, assistant_event, user_event
 from backend.config import Settings
 from backend.languages import DEFAULT_LANGUAGE, LANGUAGES
@@ -16,7 +16,9 @@ from backend.server import (
     SPEED_MIN,
     _context_response,
     _greeting_response,
+    _prompt_response,
     _require_language,
+    _require_level,
     _require_scenario,
     _require_speed,
     _require_voice,
@@ -89,6 +91,28 @@ def test_require_scenario_rejects_when_none_configured():
     assert exc_info.value.status_code == 400
 
 
+def test_require_level_accepts_none_and_known_names():
+    config = AppConfig(levels=(Level(name="Beginner", value="Speak slowly in <lang>."),))
+    assert _require_level(config, None) is None
+    assert _require_level(config, "Beginner") == Level(
+        name="Beginner", value="Speak slowly in <lang>."
+    )
+
+
+def test_require_level_rejects_unknown():
+    config = AppConfig(levels=(Level(name="Beginner", value="x"),))
+    with pytest.raises(HTTPException) as exc_info:
+        _require_level(config, "Intermediate")
+    assert exc_info.value.status_code == 400
+    assert "Beginner" in exc_info.value.detail
+
+
+def test_require_level_rejects_when_none_configured():
+    with pytest.raises(HTTPException) as exc_info:
+        _require_level(AppConfig(), "Beginner")
+    assert exc_info.value.status_code == 400
+
+
 def _session() -> Session:
     """A session stand-in: the worker is irrelevant to the context payload."""
     return Session(
@@ -145,6 +169,25 @@ def test_greeting_endpoint_is_registered():
     assert "GET" in routes["/greeting"].methods
 
 
+def test_prompt_response_returns_the_rendered_prompt():
+    prompt = "You are a kind tutor. Speak Japanese with the learner."
+    session = Session(worker=None, context=LLMContext(messages=[]), system_prompt=prompt)
+    assert _prompt_response({"pc-1": session}, "pc-1") == {"system_prompt": prompt}
+
+
+def test_prompt_response_404_for_unknown_session():
+    with pytest.raises(HTTPException) as exc_info:
+        _prompt_response({}, "gone")
+    assert exc_info.value.status_code == 404
+
+
+def test_prompt_endpoint_is_registered():
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    assert "/prompt" in routes
+    assert "GET" in routes["/prompt"].methods
+
+
 def test_languages_endpoint_lists_languages_and_default():
     app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
     routes = {getattr(route, "path", None): route for route in app.routes}
@@ -187,6 +230,33 @@ def test_scenarios_endpoint_empty_when_none_configured():
     routes = {getattr(route, "path", None): route for route in app.routes}
     payload = asyncio.run(routes["/scenarios"].endpoint())
     assert payload == {"scenarios": []}
+
+
+def test_levels_endpoint_lists_levels():
+    config = AppConfig(
+        levels=(
+            Level(name="Beginner", value="Speak slowly in <lang>."),
+            Level(name="Intermediate", value="Speak naturally in <lang>."),
+        )
+    )
+    app = create_app(Settings(), config, runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    assert "/levels" in routes
+    assert "GET" in routes["/levels"].methods
+    payload = asyncio.run(routes["/levels"].endpoint())
+    assert payload == {
+        "levels": [
+            {"name": "Beginner", "value": "Speak slowly in <lang>."},
+            {"name": "Intermediate", "value": "Speak naturally in <lang>."},
+        ]
+    }
+
+
+def test_levels_endpoint_empty_when_none_configured():
+    app = create_app(Settings(), AppConfig(), runner=None, request_handler=None)
+    routes = {getattr(route, "path", None): route for route in app.routes}
+    payload = asyncio.run(routes["/levels"].endpoint())
+    assert payload == {"levels": []}
 
 
 class _StubWorker:

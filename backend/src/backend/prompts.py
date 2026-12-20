@@ -1,12 +1,13 @@
-"""Rendering the prompt templates (system prompt, hello prompt, scenarios).
+"""Rendering the prompt templates (system prompt, hello prompt, levels, scenarios).
 
 The system prompt (the ``systemPrompt`` key of the conversation config —
 see :mod:`backend.app_config`) and the hello prompt
 (:data:`backend.config.DEFAULT_HELLO_PROMPT` / the ``HELLO_PROMPT``
 setting) are templates: ``<lang>`` marks where the conversation language
 goes and ``<name>`` where the session's voice name goes. A selected
-scenario's ``value`` is appended to the system prompt template *before*
-rendering, so its text can use the same tags. Every session renders its
+level's and scenario's ``values`` are appended to the system prompt
+template *before* rendering (level first), so their text can use the same
+tags. Every session renders its
 templates with its own choices before they enter the LLM context, so one
 template serves every language and voice.
 """
@@ -37,4 +38,4 @@ def explain_prompt(message: str) -> str:
     like any other reply, so it flows back out through the TTS engine's
     transforms and reaches the chat view as a new assistant event.
     """
-    return f'explain what "{message}" means, in English.  state the original followed by an english translation, sentence by sentence.  do not emit any parenthesized romanized conversions.'
+    return f'explain what "{message}" means, in English.  state the english translation followed by the original, sentence by sentence.  do not emit any parenthesized romanized conversions.'

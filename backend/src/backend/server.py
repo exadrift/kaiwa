@@ -29,7 +29,7 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
-from .app_config import AppConfig, Scenario, load_app_config
+from .app_config import AppConfig, Level, Scenario, load_app_config
 from .config import Settings
 from .llm_context import context_usage, resolve_context_window
 from .prompts import explain_prompt
@@ -56,6 +56,9 @@ class OfferRequest(BaseModel):
     # GET /languages). Optional; when omitted the session runs in the
     # config's default language (the first of its languages list).
     language: str | None = None
+    # Difficulty level selected in the frontend (a name from GET /levels).
+    # Optional; when omitted the session runs with the plain system prompt.
+    level: str | None = None
     # Conversation scenario selected in the frontend (a name from
     # GET /scenarios). Optional; when omitted the session runs with the
     # plain system prompt.
@@ -102,6 +105,22 @@ def _require_language(app_config: AppConfig, language: str | None) -> str | None
         msg = f"Unknown language '{language}'. Known languages: {known}"
         raise HTTPException(status_code=400, detail=msg)
     return language
+
+
+def _require_level(app_config: AppConfig, level: str | None) -> Level | None:
+    """Resolve the requested level name, or reject it with a 400.
+
+    ``None`` (client picked no level) is valid: the session then runs
+    with the plain system prompt.
+    """
+    if level is None:
+        return None
+    resolved = app_config.level_by_name(level)
+    if resolved is None:
+        known = ", ".join(x.name for x in app_config.levels) or "(none configured)"
+        msg = f"Unknown level '{level}'. Known levels: {known}"
+        raise HTTPException(status_code=400, detail=msg)
+    return resolved
 
 
 def _require_scenario(app_config: AppConfig, scenario: str | None) -> Scenario | None:
@@ -165,6 +184,22 @@ def _greeting_response(sessions: dict[str, Session], pc_id: str) -> dict[str, bo
     return {"greeting_done": session.greeting_done.is_set()}
 
 
+def _prompt_response(sessions: dict[str, Session], pc_id: str) -> dict[str, str]:
+    """Build the ``GET /prompt`` payload for one session, or reject with a 404.
+
+    ``system_prompt`` is the fully rendered system prompt the session's tutor
+    runs with — the config template with the level's and scenario's values
+    appended and the ``<lang>``/``<name>`` placeholders filled. The frontend's
+    chat view shows it on demand, so the learner can see what the tutor is
+    instructed to do.
+    """
+    session = sessions.get(pc_id)
+    if session is None:
+        msg = f"No active session '{pc_id}'"
+        raise HTTPException(status_code=404, detail=msg)
+    return {"system_prompt": session.system_prompt}
+
+
 def create_app(
     settings: Settings,
     app_config: AppConfig,
@@ -219,6 +254,7 @@ def create_app(
         voice: Voice | None = None,
         speed: float | None = None,
         language: str | None = None,
+        level: Level | None = None,
         scenario: Scenario | None = None,
     ) -> None:
         """Callback invoked by the request handler for each new WebRTC connection."""
@@ -230,6 +266,7 @@ def create_app(
             voice=voice,
             tts_speed=speed,
             language=language,
+            level=level,
             scenario=scenario,
             context_window_tokens=context_window_tokens,
         )
@@ -260,6 +297,16 @@ def create_app(
             "languages": list(app_config.languages),
         }
 
+    @app.get("/levels")
+    async def get_levels() -> dict[str, Any]:
+        """List the conversation difficulty levels the backend offers.
+
+        The frontend fills its level dropdown from this: ``name`` is
+        displayed and sent back with ``POST /offer``; ``value`` is the
+        instruction the session appends to its system prompt.
+        """
+        return {"levels": [{"name": x.name, "value": x.value} for x in app_config.levels]}
+
     @app.get("/scenarios")
     async def get_scenarios() -> dict[str, Any]:
         """List the conversation scenarios the backend offers.
@@ -274,10 +321,11 @@ def create_app(
     async def offer(request: OfferRequest) -> dict[str, str]:
         """Exchange an SDP offer for an answer and start a session."""
         # Validate before touching the SDP so a bad voice id, language,
-        # scenario or speed fails fast with a clear error instead of a broken
+        # level, scenario or speed fails fast with a clear error instead of a broken
         # session.
         voice = _require_voice(request.voice)
         language = _require_language(app_config, request.language)
+        level = _require_level(app_config, request.level)
         scenario = _require_scenario(app_config, request.scenario)
         speed = _require_speed(request.speed)
 
@@ -294,6 +342,7 @@ def create_app(
                 voice=voice,
                 speed=speed,
                 language=language,
+                level=level,
                 scenario=scenario,
             )
 
@@ -357,6 +406,17 @@ def create_app(
         is gone.
         """
         return _greeting_response(sessions, pc_id)
+
+    @app.get("/prompt")
+    async def prompt(pc_id: str) -> dict[str, str]:
+        """The system prompt a session's tutor runs with; fetched on demand.
+
+        The chat view's prompt button opens this in an overlay: the config
+        template with the selected level's and scenario's values appended and
+        the ``<lang>``/``<name>`` placeholders filled in. 404 once the session
+        is gone.
+        """
+        return _prompt_response(sessions, pc_id)
 
     @app.websocket("/ws/{pc_id}")
     async def chat_stream(websocket: WebSocket, pc_id: str) -> None:
@@ -484,7 +544,8 @@ async def run_server(settings: Settings) -> None:
     app_config = load_app_config(settings.config_path)
     logger.info(
         f"Conversation config '{settings.config_path}': languages "
-        f"{', '.join(app_config.languages)}, {len(app_config.scenarios)} scenarios"
+        f"{', '.join(app_config.languages)}, {len(app_config.levels)} levels, "
+        f"{len(app_config.scenarios)} scenarios"
     )
     missing = list(settings.prompts_missing_language_tag())
     if "<lang>" not in app_config.system_prompt:

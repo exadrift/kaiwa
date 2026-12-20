@@ -23,7 +23,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY assets ./assets
 # The conversation configuration schema (languages, system prompt,
-# scenarios); CONFIG_PATH defaults to config.yaml relative to the working
+# levels, scenarios); CONFIG_PATH defaults to config.yaml relative to the working
 # directory (/app).
 COPY config.yaml ./
 RUN uv sync --frozen --no-dev
