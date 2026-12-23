@@ -88,7 +88,8 @@ async def detect_context_window(settings: Settings) -> int | None:
     """Look up the conversation model's context window on the model server.
 
     Queries the OpenAI-compatible ``/models`` endpoint and reads the
-    ``context_length`` llama-server reports for ``LLM_MODEL`` (the OpenAI SDK
+    ``context_length`` llama-server reports for the conversation model
+    (``models.llm.model`` in the config file; the OpenAI SDK
     keeps unknown model fields accessible as attributes, with ``model_extra``
     as a fallback). Returns ``None`` when the server cannot be reached, does
     not list the model, or does not report a window — the caller decides the

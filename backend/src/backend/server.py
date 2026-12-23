@@ -11,6 +11,7 @@ frontend's chat view — see :mod:`backend.chat_events`.
 
 import asyncio
 import contextlib
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.workers.runner import WorkerRunner
 from pydantic import BaseModel
 
-from .app_config import AppConfig, Level, Scenario, load_app_config
+from .app_config import AppConfig, Level, ModelsConfig, Scenario, load_app_config
 from .config import Settings
 from .llm_context import context_usage, resolve_context_window
 from .prompts import explain_prompt
@@ -40,6 +41,12 @@ from .voices import Voice, list_voices, resolve_voice
 # Accepted speech rate range for POST /offer; matches the OpenAI TTS API.
 SPEED_MIN = 0.25
 SPEED_MAX = 4.0
+
+# Accepted sentence-end wait range for POST /offer, in milliseconds: the VAD's
+# stop time, how long the user must be silent before the sentence is treated as
+# ended. The frontend's slider spans this range; pipecat's default is 200 ms.
+VAD_STOP_MS_MIN = 100
+VAD_STOP_MS_MAX = 2000
 
 
 class OfferRequest(BaseModel):
@@ -67,6 +74,11 @@ class OfferRequest(BaseModel):
     # Optional; 1.0/None is the native rate. Backends without a native speed
     # parameter (llama.cpp's Qwen3-TTS) are time-stretched post-synthesis.
     speed: float | None = None
+    # Sentence-end wait selected in the frontend, in milliseconds: how long the
+    # user must be silent before the pipeline treats the sentence as ended and
+    # flushes the transcript (the VAD's stop time). Optional; None is pipecat's
+    # default (200 ms).
+    vad_stop_ms: int | None = None
 
 
 class CandidateRequest(BaseModel):
@@ -153,6 +165,23 @@ def _require_speed(speed: float | None) -> float | None:
     return speed
 
 
+def _require_vad_stop_ms(vad_stop_ms: int | None) -> int | None:
+    """Validate the requested sentence-end wait, or reject the offer with a 400.
+
+    ``None`` (client picked no wait) is valid: the session then runs at the
+    VAD's default stop time.
+    """
+    if vad_stop_ms is None:
+        return None
+    if not VAD_STOP_MS_MIN <= vad_stop_ms <= VAD_STOP_MS_MAX:
+        msg = (
+            f"Sentence-end wait {vad_stop_ms} ms out of range "
+            f"({VAD_STOP_MS_MIN} to {VAD_STOP_MS_MAX})"
+        )
+        raise HTTPException(status_code=400, detail=msg)
+    return vad_stop_ms
+
+
 def _context_response(
     sessions: dict[str, Session],
     context_window_tokens: int | None,
@@ -198,6 +227,29 @@ def _prompt_response(sessions: dict[str, Session], pc_id: str) -> dict[str, str]
         msg = f"No active session '{pc_id}'"
         raise HTTPException(status_code=404, detail=msg)
     return {"system_prompt": session.system_prompt}
+
+
+def settings_with_models(settings: Settings, models: ModelsConfig) -> Settings:
+    """Return ``settings`` with the pipeline model selection from ``models`` applied.
+
+    The module/model/voice names and the STT language-prompt flag live in the
+    config file's ``models:`` section now — not in environment variables — so
+    ``run_server`` folds them into the settings once at startup and everything
+    downstream (service building, readiness probes) reads them from the
+    settings as before. A TTS stage without a ``voice`` keeps the built-in
+    default.
+    """
+    return dataclasses.replace(
+        settings,
+        stt_module=models.stt.module,
+        stt_model=models.stt.model,
+        stt_language_prompt=models.stt.language_prompt,
+        llm_module=models.llm.module,
+        llm_model=models.llm.model,
+        tts_module=models.tts.module,
+        tts_model=models.tts.model,
+        tts_voice=models.tts.voice or settings.tts_voice,
+    )
 
 
 def create_app(
@@ -256,6 +308,7 @@ def create_app(
         language: str | None = None,
         level: Level | None = None,
         scenario: Scenario | None = None,
+        vad_stop_ms: int | None = None,
     ) -> None:
         """Callback invoked by the request handler for each new WebRTC connection."""
         pc_id = webrtc_connection.pc_id
@@ -268,6 +321,7 @@ def create_app(
             language=language,
             level=level,
             scenario=scenario,
+            vad_stop_ms=vad_stop_ms,
             context_window_tokens=context_window_tokens,
         )
 
@@ -320,14 +374,15 @@ def create_app(
     @app.post("/offer")
     async def offer(request: OfferRequest) -> dict[str, str]:
         """Exchange an SDP offer for an answer and start a session."""
-        # Validate before touching the SDP so a bad voice id, language,
-        # level, scenario or speed fails fast with a clear error instead of a broken
-        # session.
+        # Validate before touching the SDP so a bad voice id, language, level,
+        # scenario, speed or sentence-end wait fails fast with a clear error
+        # instead of a broken session.
         voice = _require_voice(request.voice)
         language = _require_language(app_config, request.language)
         level = _require_level(app_config, request.level)
         scenario = _require_scenario(app_config, request.scenario)
         speed = _require_speed(request.speed)
+        vad_stop_ms = _require_vad_stop_ms(request.vad_stop_ms)
 
         rtc_request = SmallWebRTCRequest(
             sdp=request.sdp,
@@ -344,6 +399,7 @@ def create_app(
                 language=language,
                 level=level,
                 scenario=scenario,
+                vad_stop_ms=vad_stop_ms,
             )
 
         answer = await request_handler.handle_web_request(rtc_request, on_new_connection)
@@ -542,10 +598,21 @@ async def run_server(settings: Settings) -> None:
     whole lifetime of the process and sessions can be added/removed freely.
     """
     app_config = load_app_config(settings.config_path)
+    # The model selection lives in the config file, not the environment:
+    # fold it into the settings so sessions, probes and services all read
+    # the same settings object they always have.
+    settings = settings_with_models(settings, app_config.models)
     logger.info(
         f"Conversation config '{settings.config_path}': languages "
         f"{', '.join(app_config.languages)}, {len(app_config.levels)} levels, "
         f"{len(app_config.scenarios)} scenarios"
+    )
+    models = app_config.models
+    logger.info(
+        f"Pipeline models: STT {models.stt.module}/{models.stt.model}, "
+        f"LLM {models.llm.module}/{models.llm.model}, "
+        f"TTS {models.tts.module}/{models.tts.model}"
+        + (f" (voice {models.tts.voice})" if models.tts.voice else "")
     )
     missing = list(settings.prompts_missing_language_tag())
     if "<lang>" not in app_config.system_prompt:

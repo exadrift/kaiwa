@@ -23,6 +23,12 @@
   // 0.5x (slower) and the right end 2x (faster), mirrored around 1x.
   let speedStep = $state(0);
   const speechRate = $derived(Math.pow(2, Number(speedStep) / 50));
+  // Sentence-end wait (the VAD's stop time): how long the user must be silent
+  // before the tutor treats the sentence as ended and replies. The backend
+  // accepts 100-2000 ms and defaults to 200 ms; shorter waits reply faster but
+  // cut into pauses between sentences.
+  let vadStopMs = $state(200);
+  const vadStopWait = $derived(Math.round(Number(vadStopMs)));
   let connected = $state(false);
   let starting = $state(false);
   let status = $state('Requesting microphone permission…');
@@ -368,8 +374,9 @@
   }
 
   // Persisted UI settings: microphone, speaker, voice, language, level,
-  // scenario, and speech speed are stored in localStorage on change and
-  // restored on load, so the panel comes back the way the user left it.
+  // scenario, speech speed, and the sentence-end wait are stored in
+  // localStorage on change and restored on load, so the panel comes back
+  // the way the user left it.
   // The theme keeps its own key (above) so it can be applied before first paint.
   const SETTINGS_KEY = 'kaiwa-settings';
   /** True once stored settings have been read; guards against saving defaults over them. */
@@ -396,6 +403,10 @@
     if (Number.isFinite(step)) {
       speedStep = Math.min(50, Math.max(-50, Math.round(step)));
     }
+    const vadStop = Number(saved.vadStopMs);
+    if (Number.isFinite(vadStop)) {
+      vadStopMs = Math.min(2000, Math.max(100, Math.round(vadStop)));
+    }
   }
 
   /** Write the current settings to storage (a no-op before restoration runs). */
@@ -412,6 +423,7 @@
           level: selectedLevel,
           scenario: selectedScenario,
           speedStep: Number(speedStep),
+          vadStopMs: Number(vadStopMs),
         }),
       );
     } catch {
@@ -430,6 +442,7 @@
     void selectedLevel;
     void selectedScenario;
     void speedStep;
+    void vadStopMs;
     saveSettings();
   });
 
@@ -543,6 +556,7 @@
           level: selectedLevel || undefined,
           scenario: selectedScenario || undefined,
           speed: speechRate,
+          vad_stop_ms: vadStopWait,
         }),
       });
       if (!response.ok) {
@@ -746,6 +760,18 @@
           max="50"
           step="1"
           bind:value={speedStep}
+          disabled={connected}
+        />
+      </label>
+
+      <label class="field">
+        <span>Sentence-end wait: {vadStopWait} ms</span>
+        <input
+          type="range"
+          min="100"
+          max="2000"
+          step="50"
+          bind:value={vadStopMs}
           disabled={connected}
         />
       </label>

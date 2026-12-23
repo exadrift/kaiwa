@@ -84,13 +84,14 @@ Everything lives under the two top-level keys in `chart/values.yaml`
 | `backend.config.openaiBaseUrl` | `""` | OpenAI-compatible model server URL — set in practice |
 | `backend.config.openaiApiKey` | `""` | Model server API key → Secret → `OPENAI_API_KEY` |
 | `backend.secret.existingSecret` | `""` | Use an existing Secret instead (key `openai-api-key`) |
-| `backend.config.sttModel` / `llmModel` / `ttsModel` / `ttsVoice` … | see values | Pipeline model selection (all `config.py` env vars are covered, plus `config.extraEnv` for anything else) |
+| `backend.config.extraEnv` | `{}` | Extra environment variables — the pipeline model selection moved to `config.yaml`'s `models:` section (baked into the image, see below) |
 | `backend.hostNetwork` | `false` | See "WebRTC media reachability" |
 | `backend.resources` | 500m/512Mi → 2/2Gi | The pipeline is heavy (onnxruntime VAD, OpenCV, 207 MB SudachiDict mmap) |
 
-The conversation config (`config.yaml`: languages, system prompt,
-levels, scenarios) is baked into the backend image at build time; `backend.config.configPath`
-can point at a different file if you mount one (e.g. via your own ConfigMap).
+The conversation config (`config.yaml`: languages, system prompt, levels,
+scenarios and the `models:` pipeline model selection) is baked into the
+backend image at build time; `backend.config.configPath` can point at a
+different file if you mount one (e.g. via your own ConfigMap).
 
 ## WebRTC media reachability
 

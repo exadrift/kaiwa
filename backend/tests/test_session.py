@@ -6,7 +6,7 @@ import pytest
 
 from backend.app_config import AppConfig, Level, Scenario
 from backend.config import Settings
-from backend.session import _hello_prompt, _session_prompt, _voice_name
+from backend.session import _hello_prompt, _session_prompt, _vad_params, _voice_name
 from backend.voices import Voice
 
 PROMPT = "You are <name>, a friendly <lang> language tutor."
@@ -93,3 +93,13 @@ def test_hello_prompt_fills_the_voice_name_too():
         Settings(hello_prompt="Say hi as <name> in <lang>."), AppConfig(), None, "Korean"
     )
     assert prompt == "Say hi as <name> in Korean."
+
+
+def test_vad_params_default_without_a_wait():
+    assert _vad_params(None) is None
+
+
+def test_vad_params_convert_the_millisecond_wait_to_seconds():
+    params = _vad_params(500)
+    assert params is not None
+    assert params.stop_secs == 0.5

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import LLMMessagesAppendFrame, TranscriptionFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
@@ -78,6 +79,7 @@ async def build_session(
     level: Level | None = None,
     scenario: Scenario | None = None,
     tts_speed: float | None = None,
+    vad_stop_ms: int | None = None,
     context_window_tokens: int | None = None,
 ) -> Session:
     """Build a session — pipeline worker and LLM context — for a new client.
@@ -111,6 +113,10 @@ async def build_session(
     use the same tags.
     ``tts_speed`` is the speech rate multiplier the client picked (above 1
     speaks faster); when None the TTS service runs at its default rate 1.0.
+    ``vad_stop_ms`` is the sentence-end wait the client picked, in
+    milliseconds: how long the user must be silent before the pipeline treats
+    the sentence as ended and flushes the transcript. When None the VAD runs
+    at pipecat's default stop time.
     ``context_window_tokens`` is the conversation model's context window in
     tokens (resolved once at startup by
     :func:`backend.llm_context.resolve_context_window`); when set, the
@@ -139,6 +145,8 @@ async def build_session(
         logger.info(f"[{pc_id}] Scenario '{scenario.name}'")
     if tts_speed is not None and tts_speed != 1.0:
         logger.info(f"[{pc_id}] TTS speed {tts_speed:g}x")
+    if vad_stop_ms is not None:
+        logger.info(f"[{pc_id}] Sentence-end wait {vad_stop_ms} ms")
     # trace_label tags the timestamped reply-path trace (backend.latency_log):
     # STT/LLM events are logged by handlers registered on the services, and
     # KaiwaTTSService logs its two events under the same tag.
@@ -166,6 +174,9 @@ async def build_session(
     # VADUserStoppedSpeakingFrame, which the aggregator broadcasts. Without a VAD
     # source the STT service never fires (and the STT model is never loaded). The
     # same VAD also powers user turn detection and interruption for the session.
+    # The client's sentence-end wait (``vad_stop_ms``) is the VAD's stop time:
+    # how long the silence must last before the user-stopped frame fires (see
+    # :func:`_vad_params`).
     # empty_user_turn=None disables the empty-turn recovery that is ON by
     # default: when a user turn ends with no transcript (noise, a cough, speech
     # the ASR missed), the aggregator would append a developer-role message to
@@ -195,7 +206,7 @@ async def build_session(
     aggregators = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(),
+            vad_analyzer=SileroVADAnalyzer(params=_vad_params(vad_stop_ms)),
             empty_user_turn=None,
         ),
         assistant_params=assistant_params,
@@ -305,6 +316,18 @@ def _resolve_voice_ref(settings: Settings, voice: Voice | None) -> str | None:
         return settings.tts_voice_ref
     voices = list_voices()
     return str(voices[0].path) if voices else None
+
+
+def _vad_params(vad_stop_ms: int | None) -> VADParams | None:
+    """VAD parameters for the session's sentence-end wait, or None for defaults.
+
+    ``stop_secs`` is how long the user must be silent before the VAD confirms
+    the sentence ended: the wait the frontend's setup slider picks, in
+    milliseconds on the wire. None keeps pipecat's default parameters.
+    """
+    if vad_stop_ms is None:
+        return None
+    return VADParams(stop_secs=vad_stop_ms / 1000)
 
 
 def _session_prompt(

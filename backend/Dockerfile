@@ -22,9 +22,9 @@ RUN uv sync --frozen --no-dev --no-install-project
 # editable, so those relative paths stay valid inside the virtualenv.
 COPY src ./src
 COPY assets ./assets
-# The conversation configuration schema (languages, system prompt,
-# levels, scenarios); CONFIG_PATH defaults to config.yaml relative to the working
-# directory (/app).
+# The configuration schema (languages, system prompt, levels, scenarios and
+# the models section); CONFIG_PATH defaults to config.yaml relative to the
+# working directory (/app).
 COPY config.yaml ./
 RUN uv sync --frozen --no-dev
 

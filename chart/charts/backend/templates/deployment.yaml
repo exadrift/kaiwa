@@ -68,20 +68,6 @@ spec:
                   name: {{ .Values.secret.existingSecret | default (include "backend.fullname" .) }}
                   key: {{ .Values.secret.existingSecretKey }}
             {{- end }}
-            - name: STT_MODULE
-              value: {{ .Values.config.sttModule | quote }}
-            - name: STT_MODEL
-              value: {{ .Values.config.sttModel | quote }}
-            - name: LLM_MODULE
-              value: {{ .Values.config.llmModule | quote }}
-            - name: LLM_MODEL
-              value: {{ .Values.config.llmModel | quote }}
-            - name: TTS_MODULE
-              value: {{ .Values.config.ttsModule | quote }}
-            - name: TTS_MODEL
-              value: {{ .Values.config.ttsModel | quote }}
-            - name: TTS_VOICE
-              value: {{ .Values.config.ttsVoice | quote }}
             - name: PARENTHESES_REMOVAL
               value: {{ .Values.config.parenthesesRemoval | quote }}
             {{- with .Values.config.configPath }}

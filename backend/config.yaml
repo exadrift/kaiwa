@@ -62,3 +62,26 @@ scenarios:
     value: >-
       you are one of my closest friends and we're out having drinks together.  Discuss current events, family life, recent
       activities, etc.
+
+# The pipeline model selection: which module builds each stage and which
+# model it runs (moved here from the STT_MODULE/STT_MODEL/LLM_MODULE/
+# LLM_MODEL/TTS_MODULE/TTS_MODEL/TTS_VOICE environment variables). A module
+# is a short name (openai, openai_realtime, or openai_voice_ref for TTS) or
+# a dotted path to a pipecat service class — see src/backend/services.py.
+# `voice` is TTS-only: the speaker name the TTS service synthesizes with
+# (the old TTS_VOICE; optional, defaults to "alloy"). `languagePrompt` is
+# STT-only: "on" or "off" (the old STT_LANGUAGE_PROMPT) — whether the session
+# language is also sent to the STT service as a Qwen3-ASR language prompt;
+# keep it off unless the STT model is Qwen3-ASR (e.g. llama.cpp's qwen3-asr).
+models:
+  stt:
+    module: openai
+    model: qwen3-asr
+    languagePrompt: "on"
+  llm:
+    module: openai
+    model: qwen3-conversation
+  tts:
+    module: openai_voice_ref
+    model: qwen3-tts
+    voice: alloy

@@ -9,7 +9,13 @@ from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTServi
 from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
 
 from backend.config import Settings
-from backend.services import SERVICE_REGISTRY, build_services, to_realtime_url
+from backend.services import (
+    _QWEN3_ASR_LANGUAGES,
+    SERVICE_REGISTRY,
+    _qwen3_asr_language_prompt,
+    build_services,
+    to_realtime_url,
+)
 from backend.tts import KaiwaTTSService
 from backend.voices import list_voices
 
@@ -78,6 +84,97 @@ def test_build_services_stt_language_unmappable_keeps_default_and_warns(lines):
     # in place, with a warning so the gap stays visible.
     assert stt._settings.language == "en"
     assert any("Klingon" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("Russian", "语种信息：Russian"),
+        ("Japanese", "语种信息：Japanese"),
+        # A language variant resolves to its base language's canonical name.
+        ("Japanese (casual)", "语种信息：Japanese"),
+        ("Chinese", "语种信息：Chinese"),
+        ("English", "语种信息：English"),
+    ],
+)
+def test_build_services_stt_language_prompt_enabled(language, expected):
+    settings = Settings(stt_language_prompt=True)
+    stt, _llm, _tts = build_services(settings, language=language)
+    # The session language is sent as the Qwen3-ASR system prompt (through
+    # the transcription API's prompt parameter), on top of the ISO code.
+    assert stt._settings.prompt == expected
+    assert stt._settings.language in ("ru", "ja", "zh", "en")
+
+
+def test_build_services_stt_language_prompt_disabled_by_default():
+    stt, _llm, _tts = build_services(Settings(), language="Russian")
+    # Off by default: only Qwen3-ASR understands the 语种信息 prompt format;
+    # other backends may misread the text as style guidance.
+    assert not isinstance(stt._settings.prompt, str)
+
+
+def test_build_services_stt_language_prompt_unsupported_language_warns(lines):
+    settings = Settings(stt_language_prompt=True)
+    stt, _llm, _tts = build_services(settings, language="Norwegian")
+    # Norwegian is not among Qwen3-ASR's languages: no prompt is sent, and
+    # the gap stays visible in the log.
+    assert not isinstance(stt._settings.prompt, str)
+    assert any("Norwegian" in line for line in lines)
+
+
+def test_build_services_stt_language_prompt_without_language():
+    settings = Settings(stt_language_prompt=True)
+    stt, _llm, _tts = build_services(settings)
+    # No session language: no prompt is sent.
+    assert not isinstance(stt._settings.prompt, str)
+
+
+def test_qwen3_asr_languages_cover_the_official_list():
+    # The 30 languages Qwen3-ASR supports (QwenLM/Qwen3-ASR README), plus the
+    # "tl" bridge for kaiwa's Tagalog name (Qwen3-ASR calls it Filipino).
+    official = {
+        "zh",
+        "en",
+        "yue",
+        "ar",
+        "de",
+        "fr",
+        "es",
+        "pt",
+        "id",
+        "it",
+        "ko",
+        "ru",
+        "th",
+        "vi",
+        "ja",
+        "tr",
+        "hi",
+        "ms",
+        "nl",
+        "sv",
+        "da",
+        "fi",
+        "pl",
+        "cs",
+        "fil",
+        "fa",
+        "el",
+        "hu",
+        "mk",
+        "ro",
+    }
+    assert len(official) == 30
+    assert official <= set(_QWEN3_ASR_LANGUAGES)
+    assert "tl" in _QWEN3_ASR_LANGUAGES
+
+
+def test_qwen3_asr_language_prompt_unsupported_codes():
+    # Languages kaiwa can name but Qwen3-ASR does not support get no prompt.
+    assert _qwen3_asr_language_prompt("no") is None  # Norwegian
+    assert _qwen3_asr_language_prompt("sk") is None  # Slovak
+    assert _qwen3_asr_language_prompt("uk") is None  # Ukrainian
+    assert _qwen3_asr_language_prompt("ru") == "语种信息：Russian"
 
 
 def test_build_services_dotted_path():
@@ -194,7 +291,7 @@ async def test_build_services_phonetics_runs_after_cleanup():
     _phonetics_type, phonetics = tts._text_transforms[1]
     text = await cleanup("「大阪（おおさか）」は近いです。", "sentence")
     assert text == "おおさかは近いです。"
-    assert await phonetics(text, "sentence") == "おおさかはチカイです。"
+    assert await phonetics(text, "sentence") == "おおさかはちかいです。"
 
 
 def test_unknown_module_raises():

@@ -50,28 +50,35 @@ when you press **Disconnect** or close the page.
 
 ### Configuration
 
-Settings live in two files: `.env` (see `.env.example`) for the pipeline and
-model wiring, and `config.yaml` for the conversation configuration (languages,
-system prompt, levels, scenarios; see "Languages", "Levels" and "Scenarios"
-below).
+Settings live in two files: `.env` (see `.env.example`) for the server and
+model-server wiring, and `config.yaml` for the conversation configuration
+(languages, system prompt, levels, scenarios; see "Languages", "Levels" and
+"Scenarios" below) and the pipeline model selection.
 `CONFIG_PATH` overrides the location of the YAML file (default: `config.yaml`
-in the working directory). The three pipeline stages
-each take a module (short name or dotted path to a pipecat service class) and
-a model, and share `OPENAI_BASE_URL` / `OPENAI_API_KEY`:
+in the working directory). The three pipeline stages each take a module
+(short name or dotted path to a pipecat service class) and a model in the
+YAML file's `models:` section, and share `OPENAI_BASE_URL` / `OPENAI_API_KEY`:
+
+```yaml
+models:
+  stt:
+    module: openai              # or openai_realtime, or a dotted path
+    model: gpt-4o-mini-transcribe
+    languagePrompt: "on"        # STT only; "on" | "off" — Qwen3-ASR language prompt
+  llm:
+    module: openai
+    model: gpt-4.1-mini
+  tts:
+    module: openai              # or openai_voice_ref to pin a reference clip
+    model: gpt-4o-mini-tts
+    voice: alloy                # TTS only; optional, defaults to "alloy"
+```
 
 ```ini
 OPENAI_BASE_URL=http://localhost:8000/v1
-STT_MODULE=openai            # or openai_realtime, or a dotted path
-STT_MODEL=gpt-4o-mini-transcribe
-LLM_MODULE=openai
-LLM_MODEL=gpt-4.1-mini
-TTS_MODULE=openai
-TTS_MODEL=gpt-4o-mini-tts
-TTS_VOICE=alloy
-# TTS_MODULE=openai_voice_ref      # pins the voice to a speaker reference clip
 # TTS_VOICE_REF=/path/to/voice.wav # fallback clip when no voice is selected
 # CONTEXT_WINDOW_TOKENS=65536      # context window for auto-summarization (default: detected)
-# PARENTHESES_REMOVAL=before        # furigana handling for TTS: before | in
+# PARENTHESES_REMOVAL=before       # furigana handling for TTS: before | in
 ```
 
 `openai_realtime` services derive a `ws(s)://…/realtime` URL from
@@ -153,10 +160,12 @@ Two more client commands drive the chat view's per-bubble buttons.
 `append_to_context=False`, so the replay is audio only: nothing enters the
 LLM context and no transcript event is emitted. `{"type": "explain", "text":
 "…"}` asks what a bubble means — the text (the event's `filtered` variant) is
-wrapped in `explain what "<text>" means, in English` and fed to the
-conversational LLM as a user message, the same mechanism as the session's
-greeting; the explanation flows back out through the TTS engine and arrives
-as a new assistant event like any other reply.
+wrapped in an instruction that asks, for each sentence, for the English
+translation first and the original second (`explain_prompt` in
+`src/backend/prompts.py`) and fed to the conversational LLM as a user
+message, the same mechanism as the session's greeting; the explanation
+flows back out through the TTS engine and arrives as a new assistant event
+like any other reply.
 
 ### Voices
 
@@ -186,6 +195,17 @@ Chinese, `ru` for Russian — the name-to-code table lives in
 `src/backend/services.py`), so the speech-to-text model is told what to
 listen for instead of assuming English. A name that cannot be mapped leaves
 the STT service's default in place, with a warning in the log.
+
+Some backends ignore that hint. Qwen3-ASR (e.g. llama.cpp's `qwen3-asr`)
+detects the language from the audio and drops the `language` parameter, but
+it honours a system prompt in its trained context format: with
+`models.stt.languagePrompt: "on"` in the config file, the session language is
+additionally sent as the transcription request's `prompt` — `语种信息：Russian`,
+say — which makes the model transcribe in that language. **This prompt works
+with Qwen3-ASR models only**; other backends may misread the text as style
+guidance, so leave it off for them. The languages Qwen3-ASR covers (its 30) are listed in
+`_QWEN3_ASR_LANGUAGES` in `src/backend/services.py`; a session language
+outside that list logs a warning and sends no prompt.
 
 The system prompt is a template filled per session: `<lang>` becomes the
 selected language and `<name>` the file name (without extension) of the
@@ -234,6 +254,16 @@ How the rate is applied depends on the TTS module:
 - `openai` / `openai_realtime`: the rate is forwarded natively to the
   OpenAI-compatible API as the `speed` request parameter.
 
+### Sentence-end wait
+
+`POST /offer` also accepts a `vad_stop_ms` field: how long the user must be
+silent — in milliseconds — before the pipeline treats the sentence as ended
+and flushes the transcript to the model (the VAD's stop time). The frontend
+renders it as a 100–2000 ms slider, and an offer without the field runs at
+pipecat's default (200 ms). Shorter waits make the tutor reply faster but cut
+into pauses between sentences; longer waits are more patient but add latency
+to every turn.
+
 ### TTS text cleanup
 
 Japanese replies annotate words with parenthesized readings — 岡山（おかやま）
@@ -261,9 +291,13 @@ wrote it.
 ### Japanese phoneticization
 
 Japanese sessions phoneticize the reply text before synthesis: every kanji
-word is replaced by its dictionary reading — 大阪は近いですか。 is spoken as
-オオサカはチカイですか。 (`src/backend/phonetics.py`). The dictionary is
-SudachiDict-core, the core edition of the Sudachi project's Japanese
+word is replaced by its dictionary reading, in hiragana — 大阪は近いですか。
+is spoken as おおさかはちかいですか。 (`src/backend/phonetics.py`). The
+reading is hiragana rather than the dictionary's katakana because engines
+read it more reliably and it matches the script of the resolved furigana
+annotations above — whichever form the LLM wrote a word in, the engine sees
+one script. The dictionary is SudachiDict-core, the core edition of the
+Sudachi project's Japanese
 dictionary (Works Applications, Apache-2.0), reached through the SudachiPy
 analyzer: the text is segmented into dictionary words — the longest match
 wins, so compounds like 東京駅 are read as one word — and each kanji word is

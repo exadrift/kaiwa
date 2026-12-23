@@ -12,6 +12,7 @@ ENV_VARS = (
     "OPENAI_API_KEY",
     "STT_MODULE",
     "STT_MODEL",
+    "STT_LANGUAGE_PROMPT",
     "LLM_MODULE",
     "LLM_MODEL",
     "TTS_MODULE",
@@ -22,6 +23,20 @@ ENV_VARS = (
     "CONFIG_PATH",
     "HELLO_PROMPT",
     "CONTEXT_WINDOW_TOKENS",
+)
+
+# The pipeline model selection and the STT language prompt moved from
+# environment variables to the config file's ``models:`` section — from_env
+# must ignore them.
+MODEL_ENV_VARS = (
+    "STT_MODULE",
+    "STT_MODEL",
+    "STT_LANGUAGE_PROMPT",
+    "LLM_MODULE",
+    "LLM_MODEL",
+    "TTS_MODULE",
+    "TTS_MODEL",
+    "TTS_VOICE",
 )
 
 
@@ -39,6 +54,7 @@ def test_defaults(clean_env):
     assert settings.log_level == "INFO"
     assert settings.openai_base_url == "http://localhost:8000/v1"
     assert settings.stt_module == "openai"
+    assert settings.stt_language_prompt is False
     assert settings.llm_module == "openai"
     assert settings.tts_module == "openai"
     assert settings.tts_voice == "alloy"
@@ -52,7 +68,6 @@ def test_defaults(clean_env):
 def test_from_env_overrides(clean_env, monkeypatch):
     monkeypatch.setenv("PORT", "9000")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://example:1234/v1")
-    monkeypatch.setenv("TTS_VOICE", "nova")
     monkeypatch.setenv("TTS_VOICE_REF", "/tmp/voice.wav")
     monkeypatch.setenv("PARENTHESES_REMOVAL", "in")
     monkeypatch.setenv("CONFIG_PATH", "/etc/kaiwa/config.yaml")
@@ -60,11 +75,27 @@ def test_from_env_overrides(clean_env, monkeypatch):
     settings = Settings.from_env(dotenv_path=None)
     assert settings.port == 9000
     assert settings.openai_base_url == "http://example:1234/v1"
-    assert settings.tts_voice == "nova"
     assert settings.tts_voice_ref == "/tmp/voice.wav"
     assert settings.parentheses_removal == "in"
     assert settings.config_path == "/etc/kaiwa/config.yaml"
     assert settings.hello_prompt == "Ahoy! Introduce yourself in <lang>."
+
+
+def test_migrated_model_env_vars_are_ignored(clean_env, monkeypatch):
+    """The model selection and the STT language prompt moved to config.yaml's
+    models section; from_env no longer reads the old environment variables
+    and keeps the defaults."""
+    for name in MODEL_ENV_VARS:
+        monkeypatch.setenv(name, "from-the-environment")
+    settings = Settings.from_env(dotenv_path=None)
+    assert settings.stt_module == "openai"
+    assert settings.stt_model == "gpt-4o-mini-transcribe"
+    assert settings.stt_language_prompt is False
+    assert settings.llm_module == "openai"
+    assert settings.llm_model == "gpt-4.1-mini"
+    assert settings.tts_module == "openai"
+    assert settings.tts_model == "gpt-4o-mini-tts"
+    assert settings.tts_voice == "alloy"
 
 
 def test_empty_env_falls_back_to_defaults(clean_env, monkeypatch):

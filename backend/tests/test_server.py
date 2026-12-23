@@ -7,13 +7,15 @@ from fastapi import HTTPException, WebSocketDisconnect
 from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 
-from backend.app_config import AppConfig, Level, Scenario
+from backend.app_config import AppConfig, Level, ModelConfig, ModelsConfig, Scenario
 from backend.chat_events import ChatEventBus, assistant_event, user_event
 from backend.config import Settings
 from backend.languages import DEFAULT_LANGUAGE, LANGUAGES
 from backend.server import (
     SPEED_MAX,
     SPEED_MIN,
+    VAD_STOP_MS_MAX,
+    VAD_STOP_MS_MIN,
     _context_response,
     _greeting_response,
     _prompt_response,
@@ -21,8 +23,10 @@ from backend.server import (
     _require_level,
     _require_scenario,
     _require_speed,
+    _require_vad_stop_ms,
     _require_voice,
     create_app,
+    settings_with_models,
 )
 from backend.session import Session
 from backend.voices import list_voices
@@ -54,6 +58,56 @@ def test_require_speed_rejects_out_of_range(speed):
     with pytest.raises(HTTPException) as exc_info:
         _require_speed(speed)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("vad_stop_ms", [VAD_STOP_MS_MIN, 200, 1000, VAD_STOP_MS_MAX])
+def test_require_vad_stop_ms_accepts_valid(vad_stop_ms):
+    assert _require_vad_stop_ms(vad_stop_ms) == vad_stop_ms
+
+
+def test_require_vad_stop_ms_accepts_none():
+    assert _require_vad_stop_ms(None) is None
+
+
+@pytest.mark.parametrize("vad_stop_ms", [0, 50, 99, 2001, 5000])
+def test_require_vad_stop_ms_rejects_out_of_range(vad_stop_ms):
+    with pytest.raises(HTTPException) as exc_info:
+        _require_vad_stop_ms(vad_stop_ms)
+    assert exc_info.value.status_code == 400
+
+
+def test_settings_with_models_applies_the_config_selection():
+    """run_server folds the config file's models section into the settings."""
+    models = ModelsConfig(
+        stt=ModelConfig(module="openai", model="qwen3-asr", language_prompt=True),
+        llm=ModelConfig(module="openai", model="qwen3-conversation"),
+        tts=ModelConfig(module="openai_voice_ref", model="qwen3-tts", voice="nova"),
+    )
+    settings = settings_with_models(Settings(), models)
+    assert settings.stt_module == "openai"
+    assert settings.stt_model == "qwen3-asr"
+    assert settings.stt_language_prompt is True
+    assert settings.llm_model == "qwen3-conversation"
+    assert settings.tts_module == "openai_voice_ref"
+    assert settings.tts_model == "qwen3-tts"
+    assert settings.tts_voice == "nova"
+    # Everything outside the model selection is untouched.
+    assert settings.openai_base_url == Settings().openai_base_url
+    assert settings.host == "0.0.0.0"
+
+
+def test_settings_with_models_tts_without_voice_keeps_default():
+    """A tts stage without a voice keeps the built-in default voice."""
+    models = ModelsConfig(
+        stt=ModelConfig(module="openai", model="s1"),
+        llm=ModelConfig(module="openai", model="gpt"),
+        tts=ModelConfig(module="openai", model="tts-1"),
+    )
+    settings = settings_with_models(Settings(), models)
+    assert settings.tts_model == "tts-1"
+    assert settings.tts_voice == "alloy"
+    # The stt stage omits languagePrompt: the built-in default (off) applies.
+    assert settings.stt_language_prompt is False
 
 
 def test_require_language_accepts_none_and_known():
@@ -344,7 +398,7 @@ def test_chat_endpoint_replays_history_and_ends_on_request():
         "type": "assistant",
         "text": "大阪は近いですか。",
         "filtered": "大阪は近いですか。",
-        "reading": "オオサカはチカイですか。",
+        "reading": "おおさかはちかいですか。",
         "interrupted": False,
         "seq": 1,
     }
@@ -378,14 +432,14 @@ def test_chat_endpoint_ignores_non_end_messages():
 def test_chat_endpoint_speak_replays_a_bubble_as_audio_only():
     worker = _StubWorker()
     session = Session(worker=worker, context=LLMContext(messages=[]))
-    stub = _StubWebSocket([{"type": "speak", "text": "オオサカはチカイですか。"}, {"type": "end"}])
+    stub = _StubWebSocket([{"type": "speak", "text": "おおさかはちかいですか。"}, {"type": "end"}])
 
     asyncio.run(_chat_endpoint({"pc-1": session})(stub, "pc-1"))
 
     assert len(worker.queued) == 1
     frame = worker.queued[0]
     assert isinstance(frame, TTSSpeakFrame)
-    assert frame.text == "オオサカはチカイですか。"
+    assert frame.text == "おおさかはちかいですか。"
     # Audio only: the replay leaves no trace in the context or the transcript.
     assert frame.append_to_context is False
     assert stub.sent == [{"type": "ended"}]
@@ -401,9 +455,11 @@ def test_chat_endpoint_explain_asks_the_llm_about_the_text():
     assert len(worker.queued) == 1
     frame = worker.queued[0]
     assert isinstance(frame, LLMMessagesAppendFrame)
-    assert frame.messages == [
-        {"role": "user", "content": 'explain what "大阪は近いですか。" means, in English'}
-    ]
+    expected_prompt = (
+        'break down "大阪は近いですか。" by sentence and for each sentence, '
+        "recite the English translation, followed by the original."
+    )
+    assert frame.messages == [{"role": "user", "content": expected_prompt}]
     assert frame.run_llm is True
     assert stub.sent == [{"type": "ended"}]
 

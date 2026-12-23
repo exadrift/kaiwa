@@ -3,9 +3,11 @@
 import pytest
 
 from backend.app_config import (
+    DEFAULT_MODELS,
     DEFAULT_SYSTEM_PROMPT,
     AppConfig,
     Level,
+    ModelConfig,
     Scenario,
     load_app_config,
 )
@@ -26,6 +28,18 @@ scenarios:
     value: Talk over coffee in <lang>.
   - name: Park
     value: Take a walk in <lang>.
+models:
+  stt:
+    module: openai
+    model: whisper-1
+    languagePrompt: "on"
+  llm:
+    module: openai
+    model: gpt-4.1-mini
+  tts:
+    module: openai_voice_ref
+    model: tts-1
+    voice: nova
 """
 
 
@@ -43,6 +57,7 @@ def test_defaults_match_the_builtins():
     assert config.system_prompt == DEFAULT_SYSTEM_PROMPT
     assert config.levels == ()
     assert config.scenarios == ()
+    assert config.models == DEFAULT_MODELS
 
 
 def test_from_yaml_parses_the_schema(tmp_path):
@@ -59,17 +74,67 @@ def test_from_yaml_parses_the_schema(tmp_path):
         Scenario(name="Cafe", value="Talk over coffee in <lang>."),
         Scenario(name="Park", value="Take a walk in <lang>."),
     )
+    assert config.models.stt == ModelConfig(
+        module="openai", model="whisper-1", language_prompt=True
+    )
+    assert config.models.llm == ModelConfig(module="openai", model="gpt-4.1-mini")
+    assert config.models.tts == ModelConfig(
+        module="openai_voice_ref", model="tts-1", voice="nova"
+    )
+
+
+def test_from_yaml_models_tts_voice_is_optional(tmp_path):
+    yaml_text = (
+        "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n"
+        "models:\n  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+        "  tts: {module: openai, model: tts-1}\n"
+    )
+    config = AppConfig.from_yaml(_write(tmp_path, yaml_text))
+    assert config.models.tts == ModelConfig(module="openai", model="tts-1")
+    assert config.models.tts.voice is None
+    # languagePrompt defaults to off when the stt stage omits it.
+    assert config.models.stt.language_prompt is False
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ('languagePrompt: "on"', True),
+        ('languagePrompt: "off"', False),
+        # YAML 1.1 resolves bare on/off to booleans; both forms are accepted.
+        ("languagePrompt: on", True),
+        ("languagePrompt: off", False),
+    ],
+)
+def test_from_yaml_language_prompt_accepts_on_off(tmp_path, token, expected):
+    yaml_text = (
+        "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n"
+        "models:\n"
+        f"  stt: {{module: openai, model: s1, {token}}}\n"
+        "  llm: {module: openai, model: gpt}\n"
+        "  tts: {module: openai, model: tts-1}\n"
+    )
+    config = AppConfig.from_yaml(_write(tmp_path, yaml_text))
+    assert config.models.stt.language_prompt is expected
 
 
 def test_from_yaml_allows_no_levels(tmp_path):
-    path = _write(tmp_path, "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n")
-    config = AppConfig.from_yaml(path)
+    yaml_text = (
+        "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n"
+        "models:\n  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+        "  tts: {module: openai, model: tts-1}\n"
+    )
+    config = AppConfig.from_yaml(_write(tmp_path, yaml_text))
     assert config.levels == ()
 
 
 def test_from_yaml_allows_no_scenarios(tmp_path):
-    path = _write(tmp_path, "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n")
-    config = AppConfig.from_yaml(path)
+    yaml_text = (
+        "languages: [Japanese]\nsystemPrompt: Hi <lang>.\n"
+        "models:\n  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+        "  tts: {module: openai, model: tts-1}\n"
+    )
+    config = AppConfig.from_yaml(_write(tmp_path, yaml_text))
     assert config.scenarios == ()
 
 
@@ -105,6 +170,12 @@ def test_shipped_config_file_is_valid(tmp_path):
     assert all(level.name.strip() and level.value.strip() for level in config.levels)
     assert [level.name for level in config.levels] == ["beginner", "student", "intermediate"]
     assert all(scenario.name.strip() and scenario.value.strip() for scenario in config.scenarios)
+    assert config.models.stt.model == "qwen3-asr"
+    assert config.models.llm.model == "qwen3-conversation"
+    assert config.models.tts.model == "qwen3-tts"
+    assert config.models.tts.module == "openai_voice_ref"
+    assert config.models.tts.voice == "alloy"
+    assert config.models.stt.language_prompt is True
 
 
 def test_invalid_yaml_raises(tmp_path):
@@ -158,6 +229,57 @@ def test_invalid_yaml_raises(tmp_path):
         (
             "languages: [Japanese]\nsystemPrompt: Hi\nscenarios:\n  - Cafe\n",
             "must be a mapping",
+        ),
+        ("languages: [Japanese]\nsystemPrompt: Hi\n", "missing the 'models' key"),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels: 3\n",
+            "'models' must be a mapping",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1}\n  tts: {module: openai, model: tts-1}\n",
+            "missing the 'llm' stage",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n  stt: s1\n"
+            "  llm: {module: openai, model: gpt}\n  tts: {module: openai, model: tts-1}\n",
+            "'models.stt' must be a mapping",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai}\n  llm: {module: openai, model: gpt}\n"
+            "  tts: {module: openai, model: tts-1}\n",
+            "non-empty 'model'",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+            "  tts: {module: openai, voice: nova}\n",
+            "non-empty 'model'",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1, voice: nova}\n"
+            "  llm: {module: openai, model: gpt}\n  tts: {module: openai, model: tts-1}\n",
+            "only valid under 'models.tts'",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+            "  tts: {module: openai, model: tts-1, voice: ''}\n",
+            "non-empty 'voice'",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1}\n  llm: {module: openai, model: gpt}\n"
+            "  tts: {module: openai, model: tts-1, languagePrompt: on}\n",
+            "only valid under 'models.stt'",
+        ),
+        (
+            "languages: [Japanese]\nsystemPrompt: Hi\nmodels:\n"
+            "  stt: {module: openai, model: s1, languagePrompt: maybe}\n"
+            "  llm: {module: openai, model: gpt}\n  tts: {module: openai, model: tts-1}\n",
+            "must be 'on' or 'off'",
         ),
     ],
 )

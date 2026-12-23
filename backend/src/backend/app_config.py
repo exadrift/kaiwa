@@ -1,6 +1,6 @@
 """The conversation configuration schema, loaded from a YAML file.
 
-The schema (see ``config.yaml`` in the backend root) has four keys:
+The schema (see ``config.yaml`` in the backend root) has five keys:
 
 ``languages``
     The conversation languages the backend serves. ``GET /languages``
@@ -20,6 +20,13 @@ The schema (see ``config.yaml`` in the backend root) has four keys:
     (``GET /scenarios``): each entry maps a ``name`` shown in the
     dropdown to a ``value`` — an instruction appended to the system
     prompt when that scenario is selected.
+``models``
+    The pipeline model selection: which module builds each stage
+    (``stt``, ``llm``, ``tts``) and which model it runs. The TTS stage
+    also takes an optional ``voice``; the STT stage an optional
+    ``languagePrompt`` (``on``/``off``). This section replaced the
+    STT_MODULE/STT_MODEL/STT_LANGUAGE_PROMPT/LLM_MODULE/LLM_MODEL/
+    TTS_MODULE/TTS_MODEL/TTS_VOICE environment variables.
 
 The file location comes from the ``CONFIG_PATH`` environment variable
 (:attr:`backend.config.Settings.config_path`; default ``config.yaml``,
@@ -74,6 +81,45 @@ class Level:
 
 
 @dataclass(frozen=True)
+class ModelConfig:
+    """One pipeline stage's model selection.
+
+    ``module`` is a short name from :data:`backend.services.SERVICE_REGISTRY`
+    or a dotted path to a pipecat service class; ``model`` names the model to
+    run through it. ``voice`` is TTS-only — the speaker name the TTS service
+    synthesizes with — and None when not set. ``language_prompt`` (the YAML
+    key ``languagePrompt``, ``on``/``off``) is STT-only: whether the session
+    language is also sent to the STT service as a Qwen3-ASR language prompt;
+    False when not set.
+    """
+
+    module: str
+    model: str
+    voice: str | None = None
+    language_prompt: bool = False
+
+
+@dataclass(frozen=True)
+class ModelsConfig:
+    """The ``models:`` section: the STT, LLM and TTS model selections."""
+
+    stt: ModelConfig
+    llm: ModelConfig
+    tts: ModelConfig
+
+
+# The built-in model selection — the same defaults backend.config.Settings
+# carries, so the settings and the config file can never disagree about
+# what "the default" is. Used when the config file is missing entirely; in
+# a file that exists the models section is required.
+DEFAULT_MODELS = ModelsConfig(
+    stt=ModelConfig(module="openai", model="gpt-4o-mini-transcribe"),
+    llm=ModelConfig(module="openai", model="gpt-4.1-mini"),
+    tts=ModelConfig(module="openai", model="gpt-4o-mini-tts", voice="alloy"),
+)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """The validated conversation configuration schema."""
 
@@ -87,6 +133,8 @@ class AppConfig:
     levels: tuple[Level, ...] = ()
     # Conversation scenarios offered by GET /scenarios.
     scenarios: tuple[Scenario, ...] = ()
+    # Pipeline model selection (the models section).
+    models: ModelsConfig = DEFAULT_MODELS
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "AppConfig":
@@ -120,6 +168,7 @@ class AppConfig:
             system_prompt=_system_prompt_field(data, path),
             levels=_levels_field(data, path),
             scenarios=_scenarios_field(data, path),
+            models=_models_field(data, path),
         )
 
     def level_by_name(self, name: str) -> Level | None:
@@ -237,3 +286,83 @@ def _scenarios_field(data: dict[str, Any], path: Path) -> tuple[Scenario, ...]:
         names.add(name)
         parsed.append(Scenario(name=name, value=value))
     return tuple(parsed)
+
+
+def _models_field(data: dict[str, Any], path: Path) -> ModelsConfig:
+    """Validate the ``models`` key: the stt/llm/tts model selections.
+
+    The key is required — a config file that exists must say which models
+    the pipeline runs, so a missing section is a hard error rather than a
+    silent fallback to the built-in defaults.
+    """
+    if "models" not in data:
+        msg = f"Config file {path} is missing the 'models' key"
+        raise ValueError(msg)
+    models = data["models"]
+    if not isinstance(models, dict):
+        msg = f"Config file {path}: 'models' must be a mapping, got {models!r}"
+        raise ValueError(msg)
+    return ModelsConfig(
+        stt=_model_stage_field(models, "stt", path),
+        llm=_model_stage_field(models, "llm", path),
+        tts=_model_stage_field(models, "tts", path),
+    )
+
+
+def _model_stage_field(models: dict[str, Any], stage: str, path: Path) -> ModelConfig:
+    """Validate one ``models.<stage>`` sub-mapping.
+
+    ``module`` and ``model`` are required for every stage. ``voice`` is only
+    valid under ``models.tts`` and ``languagePrompt`` only under
+    ``models.stt``.
+    """
+    section = f"models.{stage}"
+    if stage not in models:
+        msg = f"Config file {path}: 'models' is missing the '{stage}' stage"
+        raise ValueError(msg)
+    stage_config = models[stage]
+    if not isinstance(stage_config, dict):
+        msg = f"Config file {path}: '{section}' must be a mapping, got {stage_config!r}"
+        raise ValueError(msg)
+    voice = None
+    if "voice" in stage_config:
+        if stage != "tts":
+            msg = f"Config file {path}: 'voice' is only valid under 'models.tts'"
+            raise ValueError(msg)
+        voice = _model_str_field(stage_config, "voice", section, path)
+    language_prompt = False
+    if "languagePrompt" in stage_config:
+        if stage != "stt":
+            msg = f"Config file {path}: 'languagePrompt' is only valid under 'models.stt'"
+            raise ValueError(msg)
+        language_prompt = _model_on_off_field(stage_config, "languagePrompt", section, path)
+    return ModelConfig(
+        module=_model_str_field(stage_config, "module", section, path),
+        model=_model_str_field(stage_config, "model", section, path),
+        voice=voice,
+        language_prompt=language_prompt,
+    )
+
+
+def _model_str_field(stage_config: dict[str, Any], key: str, section: str, path: Path) -> str:
+    """Validate one string field of a ``models.<stage>`` mapping."""
+    value = stage_config.get(key)
+    if not isinstance(value, str) or not value.strip():
+        msg = f"Config file {path}: '{section}' needs a non-empty '{key}', got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _model_on_off_field(stage_config: dict[str, Any], key: str, section: str, path: Path) -> bool:
+    """Validate one ``on``/``off`` field of a ``models.<stage>`` mapping.
+
+    YAML 1.1 resolves bare ``on``/``off`` to booleans, so both the quoted
+    strings ``"on"``/``"off"`` and the bare words are accepted.
+    """
+    value = stage_config[key]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("on", "off"):
+        return value.strip().lower() == "on"
+    msg = f"Config file {path}: '{section}.{key}' must be 'on' or 'off', got {value!r}"
+    raise ValueError(msg)

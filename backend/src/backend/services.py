@@ -1,9 +1,10 @@
 """Factory that builds the STT, LLM and TTS services from configuration.
 
-Each pipeline stage names the module to use via environment variables
-(``STT_MODULE``, ``LLM_MODULE``, ``TTS_MODULE``). A module is either a short
-name from :data:`SERVICE_REGISTRY` below or a dotted path to any pipecat
-service class (e.g. ``pipecat.services.openai.stt.OpenAISTTService``).
+Each pipeline stage names the module to use via the config file's ``models:``
+section (``models.stt.module``, ``models.llm.module``, ``models.tts.module`` —
+see :mod:`backend.app_config`). A module is either a short name from
+:data:`SERVICE_REGISTRY` below or a dotted path to any pipecat service class
+(e.g. ``pipecat.services.openai.stt.OpenAISTTService``).
 
 Every service is constructed against the shared OpenAI-compatible backend
 (``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``) whenever its class accepts
@@ -100,6 +101,77 @@ def _stt_language_code(language: str) -> str | None:
     return None
 
 
+# The languages Qwen3-ASR supports (the 30 entries of the QwenLM/Qwen3-ASR
+# README, keyed by ISO 639-1 code), mapped to the canonical English names the
+# Qwen3-ASR tooling uses. With ``models.stt.languagePrompt`` set to ``on``,
+# the session language is sent to the STT service as a "语种信息：<name>"
+# system prompt (the transcription API's ``prompt`` parameter) — the context format
+# Qwen3-ASR was trained with. **Only Qwen3-ASR-family models understand it**:
+# they detect the language from the audio and drop the ``language`` parameter,
+# but honour this prompt; other backends may misread the text as style
+# guidance. One code bridges kaiwa's vocabulary rather than mirroring the
+# official list: "tl" (what a config.yaml "Tagalog" maps to) gets the
+# "Filipino" hint — the name Qwen3-ASR uses for the same language. The
+# official "fil", "yue", "fa" and "mk" entries are unreachable until
+# :data:`_LANGUAGE_CODES` grows matching names.
+_QWEN3_ASR_LANGUAGES: dict[str, str] = {
+    "ar": "Arabic",
+    "cs": "Czech",
+    "da": "Danish",
+    "de": "German",
+    "el": "Greek",
+    "en": "English",
+    "es": "Spanish",
+    "fa": "Persian",
+    "fi": "Finnish",
+    "fil": "Filipino",
+    "fr": "French",
+    "hi": "Hindi",
+    "hu": "Hungarian",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "mk": "Macedonian",
+    "ms": "Malay",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "ro": "Romanian",
+    "ru": "Russian",
+    "sv": "Swedish",
+    "th": "Thai",
+    "tl": "Filipino",
+    "tr": "Turkish",
+    "vi": "Vietnamese",
+    "yue": "Cantonese",
+    "zh": "Chinese",
+}
+
+# The context format Qwen3-ASR understands: a system message declaring the
+# spoken language ("语种信息" — "language information"). Verified against a
+# live qwen3-asr server: this prompt decides the transcription language (both
+# the English and the Chinese language name work), while free-form hints such
+# as "The audio is in Japanese." are ignored.
+_QWEN3_ASR_LANG_PROMPT = "语种信息：{language}"
+
+
+def _qwen3_asr_language_prompt(code: str) -> str | None:
+    """The Qwen3-ASR language prompt for an ISO 639-1 code, or None.
+
+    **Qwen3-ASR only**: the returned "语种信息：<name>" string is the context
+    format Qwen3-ASR was trained with and no other transcription backend
+    understands it (they ignore the ``language`` parameter and may treat the
+    text as style guidance), so callers must send it only when the STT model
+    is Qwen3-ASR — see ``models.stt.languagePrompt``. ``None`` means the code is
+    not one of the languages Qwen3-ASR supports.
+    """
+    name = _QWEN3_ASR_LANGUAGES.get(code)
+    if name is None:
+        return None
+    return _QWEN3_ASR_LANG_PROMPT.format(language=name)
+
+
 def build_services(
     settings: Settings,
     *,
@@ -132,9 +204,12 @@ def build_services(
     client's choice, else the config's default). It also becomes the STT
     service's language hint — the session language as an ISO 639-1 code — so
     the transcription model is told what to listen for instead of assuming
-    its default (English). Only Japanese gets the phoneticization transform;
-    for any other language the reply text reaches the engine as the cleanup
-    produced it.
+    its default (English). When ``settings.stt_language_prompt`` is enabled,
+    the language is additionally sent as a Qwen3-ASR-only ``语种信息`` system
+    prompt through the transcription API's ``prompt`` parameter (see
+    :data:`_QWEN3_ASR_LANGUAGES`). Only Japanese gets the phoneticization
+    transform; for any other language the reply text reaches the engine as
+    the cleanup produced it.
 
     ``trace_label`` tags the timestamped reply-path trace of this session (see
     :mod:`backend.latency_log`): the STT/LLM event handlers are registered
@@ -288,6 +363,27 @@ def _build(
             )
         elif "language" in setting_fields:
             setting_kwargs["language"] = Language(code)
+        # Qwen3-ASR language prompt (models.stt.languagePrompt): the same session
+        # language as a "语种信息：<name>" system prompt through the
+        # transcription API's ``prompt`` parameter. Qwen3-ASR ignores the
+        # ``language`` parameter and detects the language from the audio, but
+        # honours this prompt — and *only* Qwen3-ASR-family models understand
+        # it, so the flag must stay off for other backends (see
+        # _QWEN3_ASR_LANGUAGES).
+        if code is not None and settings.stt_language_prompt:
+            prompt = _qwen3_asr_language_prompt(code)
+            if prompt is None:
+                logger.warning(
+                    f"models.stt.languagePrompt is on, but '{language}' ({code}) "
+                    "is not a language Qwen3-ASR supports; no language prompt sent."
+                )
+            elif "prompt" in setting_fields:
+                setting_kwargs["prompt"] = prompt
+            else:
+                logger.warning(
+                    "models.stt.languagePrompt is on, but the STT service does "
+                    "not accept a prompt; the language hint will not be sent."
+                )
     if setting_kwargs and settings_cls is not None:
         kwargs["settings"] = settings_cls(**setting_kwargs)
     elif model and "model" in params:

@@ -1,8 +1,9 @@
 """Application configuration loaded from environment variables (.env supported).
 
-The conversation schema (languages, system prompt, scenarios) lives in a
-YAML file instead — see :mod:`backend.app_config`; ``CONFIG_PATH`` below
-points at it.
+The conversation schema (languages, system prompt, scenarios) and the
+pipeline model selection (the stt/llm/tts modules, models and the TTS
+voice) live in a YAML file instead — see :mod:`backend.app_config`;
+``CONFIG_PATH`` below points at it.
 """
 
 import os
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+from loguru import logger
 
 from .tts_text import REMOVAL_BEFORE, REMOVAL_MODES
 
@@ -20,6 +22,22 @@ from .tts_text import REMOVAL_BEFORE, REMOVAL_MODES
 DEFAULT_HELLO_PROMPT = (
     "(Internal instruction: the learner has just joined the session. "
     "Greet them and introduce yourself in <lang>.)"
+)
+
+# Environment variables that used to carry the pipeline model selection and
+# the STT language prompt; they moved to the config file's ``models:``
+# section (see app_config.py). Setting them is now ignored — from_env warns
+# so a stale .env or deployment does not silently run with the built-in
+# defaults.
+_MIGRATED_ENV_VARS = (
+    "STT_MODULE",
+    "STT_MODEL",
+    "STT_LANGUAGE_PROMPT",
+    "LLM_MODULE",
+    "LLM_MODEL",
+    "TTS_MODULE",
+    "TTS_MODEL",
+    "TTS_VOICE",
 )
 
 
@@ -36,9 +54,25 @@ class Settings:
     openai_base_url: str = "http://localhost:8000/v1"
     openai_api_key: str = "not-needed"
 
-    # Pipeline modules (short names or dotted paths, see services.py)
+    # Pipeline modules (short names or dotted paths, see services.py). The
+    # module/model/voice names and the STT language-prompt flag below are not
+    # read from the environment: they live in the config file's ``models:``
+    # section and run_server folds them into the settings at startup
+    # (server.settings_with_models). These defaults mirror
+    # app_config.DEFAULT_MODELS.
     stt_module: str = "openai"
     stt_model: str = "gpt-4o-mini-transcribe"
+    # Send the session's language to the STT service as a ``prompt`` hint on
+    # every transcription request. The prompt sent ("语种信息：<language>",
+    # e.g. "语种信息：Russian") is the context format Qwen3-ASR was trained
+    # with and **only Qwen3-ASR-family models understand it** — Qwen3-ASR
+    # detects the language from the audio and drops the ``language``
+    # parameter, but honours this prompt. Other backends may misread the text
+    # as style guidance, so keep this off unless the STT model is Qwen3-ASR
+    # (e.g. llama.cpp's qwen3-asr). Set by the config file's
+    # ``models.stt.languagePrompt`` ("on"/"off"). See _QWEN3_ASR_LANGUAGES in
+    # services.py.
+    stt_language_prompt: bool = False
     llm_module: str = "openai"
     llm_model: str = "gpt-4.1-mini"
     tts_module: str = "openai"
@@ -57,7 +91,7 @@ class Settings:
 
     # Conversation
     # Path of the YAML conversation configuration schema (languages,
-    # system prompt, scenarios — see src/backend/app_config.py). Loaded
+    # system prompt, scenarios, models — see src/backend/app_config.py). Loaded
     # from CONFIG_PATH; relative paths resolve from the working
     # directory the server is started from.
     config_path: str = "config.yaml"
@@ -91,10 +125,23 @@ class Settings:
     def from_env(cls, dotenv_path: str | Path | None = ".env") -> "Settings":
         """Build settings from environment variables, optionally loading a .env file.
 
-        Real environment variables take precedence over the .env file.
+        Real environment variables take precedence over the .env file. The
+        pipeline model selection and the STT language prompt are not read
+        here — they live in the config file's ``models:`` section (see
+        :mod:`backend.app_config`) and are folded into the settings at
+        startup.
         """
         if dotenv_path is not None:
             load_dotenv(dotenv_path, override=False)
+
+        stale = [name for name in _MIGRATED_ENV_VARS if os.environ.get(name)]
+        if stale:
+            logger.warning(
+                f"Ignoring environment variable(s) {', '.join(stale)}: the "
+                "pipeline model selection and the STT language prompt moved "
+                "to the 'models' section of the config file (see config.yaml "
+                "and src/backend/app_config.py)"
+            )
 
         return cls(
             host=_env_str("HOST", cls.host),
@@ -102,13 +149,6 @@ class Settings:
             log_level=_env_str("LOG_LEVEL", cls.log_level),
             openai_base_url=_env_str("OPENAI_BASE_URL", cls.openai_base_url),
             openai_api_key=_env_str("OPENAI_API_KEY", cls.openai_api_key),
-            stt_module=_env_str("STT_MODULE", cls.stt_module),
-            stt_model=_env_str("STT_MODEL", cls.stt_model),
-            llm_module=_env_str("LLM_MODULE", cls.llm_module),
-            llm_model=_env_str("LLM_MODEL", cls.llm_model),
-            tts_module=_env_str("TTS_MODULE", cls.tts_module),
-            tts_model=_env_str("TTS_MODEL", cls.tts_model),
-            tts_voice=_env_str("TTS_VOICE", cls.tts_voice),
             tts_voice_ref=_env_opt_str("TTS_VOICE_REF"),
             parentheses_removal=_env_choice(
                 "PARENTHESES_REMOVAL", cls.parentheses_removal, REMOVAL_MODES

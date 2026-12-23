@@ -29,7 +29,7 @@ def test_template_without_tags_is_unchanged():
 
 
 def test_explain_prompt_wraps_the_message():
-    assert (
-        explain_prompt("大阪は近いですか。")
-        == 'explain what "大阪は近いですか。" means, in English'
+    assert explain_prompt("大阪は近いですか。") == (
+        'break down "大阪は近いですか。" by sentence and for each sentence, '
+        "recite the English translation, followed by the original."
     )

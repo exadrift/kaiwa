@@ -33,7 +33,7 @@ def test_assistant_event_in_mode_keeps_the_word():
 def test_assistant_event_phoneticizes_japanese():
     event = assistant_event("大阪は近いですか。", removal_mode="before", japanese=True)
     assert event["filtered"] == "大阪は近いですか。"
-    assert event["reading"] == "オオサカはチカイですか。"
+    assert event["reading"] == "おおさかはちかいですか。"
 
 
 def test_assistant_event_carries_the_interrupted_flag():

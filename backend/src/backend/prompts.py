@@ -38,4 +38,10 @@ def explain_prompt(message: str) -> str:
     like any other reply, so it flows back out through the TTS engine's
     transforms and reaches the chat view as a new assistant event.
     """
-    return f'explain what "{message}" means, in English.  state the english translation followed by the original, sentence by sentence.  do not emit any parenthesized romanized conversions.'
+    # The order is scoped per sentence on purpose: phrased globally ("first
+    # give the translation, then the original") the model emits all the
+    # translations, then all the originals, in a block.
+    return (
+        f'break down "{message}" by sentence and for each sentence, '
+        "recite the English translation, followed by the original."
+    )
