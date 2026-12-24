@@ -4,6 +4,7 @@ import base64
 
 import pytest
 from loguru import logger
+from openai.types.audio.transcription import Transcription
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
 from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
@@ -16,6 +17,7 @@ from backend.services import (
     build_services,
     to_realtime_url,
 )
+from backend.stt import KaiwaSTTService
 from backend.tts import KaiwaTTSService
 from backend.voices import list_voices
 
@@ -127,6 +129,43 @@ def test_build_services_stt_language_prompt_without_language():
     stt, _llm, _tts = build_services(settings)
     # No session language: no prompt is sent.
     assert not isinstance(stt._settings.prompt, str)
+
+
+def test_build_services_stt_openai_json():
+    settings = Settings(stt_module="openai_json")
+    stt, _llm, _tts = build_services(settings)
+    assert isinstance(stt, KaiwaSTTService)
+
+
+async def test_stt_openai_json_pins_the_response_format():
+    """The transcription request must carry ``response_format="json"``:
+    LiteLLM injects ``verbose_json`` into requests that omit the field, which
+    the Qwen3-ASR backend rejects (only 'json' is supported)."""
+    settings = Settings(stt_module="openai_json", stt_language_prompt=True)
+    stt, _llm, _tts = build_services(settings, language="Chinese")
+
+    captured: dict = {}
+
+    class _FakeTranscriptions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return Transcription(text="")
+
+    class _FakeAudio:
+        transcriptions = _FakeTranscriptions()
+
+    class _FakeClient:
+        audio = _FakeAudio()
+
+    stt._client = _FakeClient()
+    await stt._transcribe(b"RIFF-fake-audio")
+
+    assert captured["response_format"] == "json"
+    assert captured["model"] == settings.stt_model
+    # The session language and the Qwen3-ASR language prompt still travel
+    # alongside the pinned response format.
+    assert captured["language"] == "zh"
+    assert captured["prompt"] == "语种信息：Chinese"
 
 
 def test_qwen3_asr_languages_cover_the_official_list():

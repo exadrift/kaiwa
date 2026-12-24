@@ -25,3 +25,7 @@ tasks:
       # not. Referenced here rather than via a `vars:` entry because go-task
       # evaluates `vars:` without positional KEY=VALUE args.
       - docker build -t {{.IMAGE}}:{{.VERSION | default "local"}} .
+  test:
+    desc: Run the backend test suite (pytest; see "Testing & Linting" in README.md)
+    cmds:
+      - uv run pytest

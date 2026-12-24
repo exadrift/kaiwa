@@ -18,6 +18,8 @@ languages:
 # its voice clip (see src/backend/prompts.py).
 systemPrompt: >-
   Your name is <name>.  Your job is to provide engaging conversation with the student so that they become a better <lang> speaker.
+  You are to play out the supplied scenario.  Always introduce yourself in a manner that most closely resembles how a person would naturally
+  act in that scenario.
 
 # Conversation difficulty levels the learner can pick in the frontend (GET
 # /levels renders the names in a dropdown). Each level maps a name to a
@@ -45,7 +47,7 @@ levels:
 scenarios:
   - name: Travel agent
     value: >-
-      you are going to role play as a travel agent, helping me decide where to travel.
+      Scenario: you are going to role play as a travel agent, helping me decide where to travel.
       we can discuss things like sight-seeing, what kind of activities are of interest.  we should get into
       topics like price and accomodations.  this is a domestic travel agency, so all things pertain to the country
       associated with the spoken language.  Remember, you're dealing with a beginner to the language, so keep things
@@ -53,29 +55,37 @@ scenarios:
 
   - name: Postal service
     value: >-
-      you work at Japan Post as a clerk and a customer in the queue has just arrived at your service window.
+      Scenario: you work at Japan Post as a clerk and a customer in the queue has just arrived at your service window.
       Greet the customer and try to find out what they want to do.  Be professional, no need to introduce yourself by name
       in this scenario.  Try to act like a real clerk, stick to just a brief asking what the customer needs, without enumerating
       all the possibilities.
 
   - name: Out for drinks
     value: >-
-      you are one of my closest friends and we're out having drinks together.  Discuss current events, family life, recent
+      Scenario: you are one of my closest friends and we're out having drinks together.  Discuss current events, family life, recent
       activities, etc.
 
 # The pipeline model selection: which module builds each stage and which
 # model it runs (moved here from the STT_MODULE/STT_MODEL/LLM_MODULE/
 # LLM_MODEL/TTS_MODULE/TTS_MODEL/TTS_VOICE environment variables). A module
-# is a short name (openai, openai_realtime, or openai_voice_ref for TTS) or
-# a dotted path to a pipecat service class — see src/backend/services.py.
+# is a short name (openai, openai_realtime, openai_json for STT, or
+# openai_voice_ref for TTS) or a dotted path to a pipecat service class —
+# see src/backend/services.py.
 # `voice` is TTS-only: the speaker name the TTS service synthesizes with
 # (the old TTS_VOICE; optional, defaults to "alloy"). `languagePrompt` is
 # STT-only: "on" or "off" (the old STT_LANGUAGE_PROMPT) — whether the session
 # language is also sent to the STT service as a Qwen3-ASR language prompt;
 # keep it off unless the STT model is Qwen3-ASR (e.g. llama.cpp's qwen3-asr).
+# Behind LiteLLM, the openai_voice_ref module also needs the TTS_BASE_URL
+# environment variable (see .env.example) set to its voice-cloning
+# pass-through route: LiteLLM's native /v1/audio/speech endpoint drops the
+# speaker reference field the module attaches.
 models:
   stt:
-    module: openai
+    # openai_json: the OpenAI STT module pinned to response_format="json" —
+    # required for the Qwen3-ASR backend behind LiteLLM, which rejects every
+    # other format (LiteLLM injects verbose_json when the field is omitted).
+    module: openai_json
     model: qwen3-asr
     languagePrompt: "on"
   llm:

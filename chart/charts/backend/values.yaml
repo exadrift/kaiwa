@@ -47,6 +47,13 @@ config:
   # your deployment (e.g. https://api.openai.com/v1 or a local
   # llama-swap). Required in practice; the app default points at localhost.
   openaiBaseUrl: ""
+  # Optional base URL for the TTS stage only (the TTS_BASE_URL env var;
+  # defaults to openaiBaseUrl). Point it at a pass-through route that
+  # forwards the synthesis body unchanged when the model server rebuilds
+  # requests and drops the speaker-reference field the openai_voice_ref
+  # module attaches — e.g. LiteLLM's voice-cloning pass-through:
+  #   ttsBaseUrl: https://litellm.kube.local.lan/voice-ref/v1
+  ttsBaseUrl: ""
   # API key for the model server. When set (and no existingSecret below),
   # the chart creates a Secret and mounts it as OPENAI_API_KEY. Leave empty
   # for local model servers that need no key.

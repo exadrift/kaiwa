@@ -103,6 +103,21 @@ class ReadinessChecker:
             timeout=PROBE_TIMEOUT_S,
             max_retries=0,
         )
+        # The TTS probe runs against the TTS stage's base URL, which can
+        # differ from the shared one: TTS_BASE_URL points at a pass-through
+        # route (e.g. LiteLLM's voice-cloning endpoint) that forwards the
+        # synthesis body unchanged. Probe the route the sessions synthesize
+        # through so a misconfigured pass-through surfaces here instead of
+        # in every session.
+        if settings.tts_base_url:
+            self._tts_client = AsyncOpenAI(
+                base_url=settings.tts_base_url,
+                api_key=settings.openai_api_key,
+                timeout=PROBE_TIMEOUT_S,
+                max_retries=0,
+            )
+        else:
+            self._tts_client = self._client
         self._stages: dict[str, StageStatus] = {name: StageStatus(name) for name in STAGES}
         self._task: asyncio.Task[None] | None = None
         # Monotonic time when the last check finished, and its outcome, for
@@ -143,6 +158,8 @@ class ReadinessChecker:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self._client.close()
+        if self._tts_client is not self._client:
+            await self._tts_client.close()
 
     @property
     def _all_ok(self) -> bool:
@@ -241,7 +258,9 @@ class ReadinessChecker:
         """Probe the speech stage with a short synthesis."""
         started = time.monotonic()
         try:
-            await self._client.audio.speech.create(
+            # The TTS stage's own client: the pass-through route (when
+            # TTS_BASE_URL is set) the sessions synthesize through.
+            await self._tts_client.audio.speech.create(
                 model=self._settings.tts_model,
                 input="Ready.",
                 voice=self._settings.tts_voice,
@@ -260,6 +279,12 @@ class ReadinessChecker:
             await self._client.audio.transcriptions.create(
                 model=self._settings.stt_model,
                 file=("readiness-probe.wav", io.BytesIO(_silent_wav()), "audio/wav"),
+                # Pin the response format: LiteLLM injects "verbose_json"
+                # into transcription requests that omit the field, which
+                # Qwen3-ASR-family backends reject (only "json" is
+                # supported). "json" is the default on OpenAI and llama.cpp,
+                # so pinning it is safe for every backend.
+                response_format="json",
             )
         except Exception as exc:
             return StageStatus(stage="stt", ok=False, error=_describe(exc), checked_at=_now_iso())

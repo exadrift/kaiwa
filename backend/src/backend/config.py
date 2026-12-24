@@ -83,6 +83,17 @@ class Settings:
     # Qwen3-TTS); see src/backend/tts.py. None uses the bundled
     # assets/tts-voice-ref.wav.
     tts_voice_ref: str | None = None
+    # Optional base URL for the TTS stage only, overriding OPENAI_BASE_URL
+    # when set; STT and LLM keep the shared URL. Point it at a proxy
+    # pass-through route that forwards the synthesis request body unchanged
+    # when the shared backend rebuilds requests and drops fields the TTS
+    # engine needs: LiteLLM's native /audio/speech route strips the
+    # llama.cpp-specific speaker_ref_b64 the openai_voice_ref module
+    # attaches (see src/backend/tts.py), while a pass_through_endpoints
+    # route such as https://litellm.example/voice-ref/v1 delivers the body
+    # to the TTS engine as-is. None (the default) uses OPENAI_BASE_URL for
+    # every stage.
+    tts_base_url: str | None = None
     # How parenthesized readings in the LLM's replies are handled before TTS
     # synthesis, e.g. 岡山（おかやま）: "before" (default) speaks the reading
     # in place of the word, "in" keeps the word and drops the reading. See
@@ -150,6 +161,7 @@ class Settings:
             openai_base_url=_env_str("OPENAI_BASE_URL", cls.openai_base_url),
             openai_api_key=_env_str("OPENAI_API_KEY", cls.openai_api_key),
             tts_voice_ref=_env_opt_str("TTS_VOICE_REF"),
+            tts_base_url=_env_opt_str("TTS_BASE_URL"),
             parentheses_removal=_env_choice(
                 "PARENTHESES_REMOVAL", cls.parentheses_removal, REMOVAL_MODES
             ),

@@ -176,6 +176,35 @@ async def test_full_check_against_unreachable_backend():
         await checker.aclose()
 
 
+async def test_stt_probe_pins_the_json_response_format():
+    """The STT probe sends ``response_format="json"`` explicitly: LiteLLM
+    injects ``verbose_json`` into transcription requests that omit the field,
+    which Qwen3-ASR backends reject (only 'json' is supported)."""
+    checker = ReadinessChecker(Settings(openai_base_url="http://127.0.0.1:9/v1"))
+    captured: dict = {}
+
+    class _FakeTranscriptions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return object()
+
+    class _FakeAudio:
+        transcriptions = _FakeTranscriptions()
+
+    class _FakeClient:
+        audio = _FakeAudio()
+
+    real_client = checker._client
+    checker._client = _FakeClient()
+    try:
+        status = await checker._probe_stt()
+    finally:
+        await real_client.close()
+
+    assert status.ok is True
+    assert captured["response_format"] == "json"
+
+
 async def test_readyz_endpoint(monkeypatch):
     """GET /readyz is wired to the readiness checker's snapshot payload."""
 

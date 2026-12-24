@@ -82,6 +82,7 @@ Everything lives under the two top-level keys in `chart/values.yaml`
 | `backend.port` | `7860` | Container port (also the `PORT` env var) |
 | `backend.service.type` / `.port` | `LoadBalancer` / `7860` | Signaling Service; must be reachable from browsers |
 | `backend.config.openaiBaseUrl` | `""` | OpenAI-compatible model server URL — set in practice |
+| `backend.config.ttsBaseUrl` | `""` | Optional TTS-stage base URL override → `TTS_BASE_URL`; pass-through route when the model server rebuilds requests (LiteLLM voice cloning, see backend README "Voices") |
 | `backend.config.openaiApiKey` | `""` | Model server API key → Secret → `OPENAI_API_KEY` |
 | `backend.secret.existingSecret` | `""` | Use an existing Secret instead (key `openai-api-key`) |
 | `backend.config.extraEnv` | `{}` | Extra environment variables — the pipeline model selection moved to `config.yaml`'s `models:` section (baked into the image, see below) |

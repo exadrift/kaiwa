@@ -168,8 +168,10 @@ def test_shipped_config_file_is_valid(tmp_path):
     assert config.languages
     assert config.system_prompt.strip()
     assert all(level.name.strip() and level.value.strip() for level in config.levels)
-    assert [level.name for level in config.levels] == ["beginner", "student", "intermediate"]
+    assert [level.name for level in config.levels] == ["Beginner", "Student", "Intermediate"]
     assert all(scenario.name.strip() and scenario.value.strip() for scenario in config.scenarios)
+    # The bundled config points at this deployment's LiteLLM-proxied models,
+    # which LiteLLM lists under their plain backend ids (GET /v1/models).
     assert config.models.stt.model == "qwen3-asr"
     assert config.models.llm.model == "qwen3-conversation"
     assert config.models.tts.model == "qwen3-tts"

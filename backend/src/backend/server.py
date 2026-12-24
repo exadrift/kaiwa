@@ -613,6 +613,7 @@ async def run_server(settings: Settings) -> None:
         f"LLM {models.llm.module}/{models.llm.model}, "
         f"TTS {models.tts.module}/{models.tts.model}"
         + (f" (voice {models.tts.voice})" if models.tts.voice else "")
+        + (f" (TTS via {settings.tts_base_url})" if settings.tts_base_url else "")
     )
     missing = list(settings.prompts_missing_language_tag())
     if "<lang>" not in app_config.system_prompt:

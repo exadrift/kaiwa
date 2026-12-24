@@ -19,6 +19,7 @@ ENV_VARS = (
     "TTS_MODEL",
     "TTS_VOICE",
     "TTS_VOICE_REF",
+    "TTS_BASE_URL",
     "PARENTHESES_REMOVAL",
     "CONFIG_PATH",
     "HELLO_PROMPT",

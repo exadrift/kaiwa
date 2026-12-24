@@ -9,7 +9,11 @@ see :mod:`backend.app_config`). A module is either a short name from
 Every service is constructed against the shared OpenAI-compatible backend
 (``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``) whenever its class accepts
 ``api_key`` / ``base_url``. Services that speak the OpenAI Realtime protocol
-derive a ``ws(s)://...`` URL from the HTTP base URL automatically.
+derive a ``ws(s)://...`` URL from the HTTP base URL automatically. The TTS
+stage instead runs against ``TTS_BASE_URL`` when it is set — a pass-through
+route (e.g. LiteLLM's ``/voice-ref`` endpoint) that forwards the synthesis
+body, the speaker reference field included, unchanged to the TTS engine;
+STT and LLM always keep the shared URL.
 """
 
 import dataclasses
@@ -31,6 +35,7 @@ from pipecat.transcriptions.language import Language
 from .config import Settings
 from .latency_log import attach_pipeline_tracing
 from .phonetics import is_japanese, phonetics_transformer
+from .stt import KaiwaSTTService
 from .tts import KaiwaTTSService
 from .tts_text import tts_text_transformer
 
@@ -39,6 +44,11 @@ SERVICE_REGISTRY: dict[str, dict[str, type]] = {
     "stt": {
         "openai": OpenAISTTService,
         "openai_realtime": OpenAIRealtimeSTTService,
+        # OpenAI-compatible STT pinned to response_format="json", for
+        # backends that reject every other transcription response format
+        # (e.g. Qwen3-ASR behind LiteLLM, which injects verbose_json into
+        # requests that omit the field).
+        "openai_json": KaiwaSTTService,
     },
     "llm": {
         "openai": OpenAILLMService,
@@ -49,6 +59,9 @@ SERVICE_REGISTRY: dict[str, dict[str, type]] = {
         # OpenAI-compatible TTS pinned to a fixed speaker reference clip, for
         # backends whose TTS model has no predefined voices (e.g. llama.cpp's
         # Qwen3-TTS, which would otherwise sample a random voice per request).
+        # Behind a proxy that rebuilds request bodies (LiteLLM), set
+        # TTS_BASE_URL to its voice-cloning pass-through route so the
+        # speaker_ref_b64 field survives to the engine.
         "openai_voice_ref": KaiwaTTSService,
     },
 }
@@ -334,7 +347,15 @@ def _build(
     if "api_key" in params or accepts_kwargs:
         kwargs["api_key"] = settings.openai_api_key
     if "base_url" in params or accepts_kwargs:
-        kwargs["base_url"] = _maybe_realtime_url(params.get("base_url"), settings.openai_base_url)
+        # The TTS stage can run against its own base URL (TTS_BASE_URL): a
+        # pass-through route (e.g. LiteLLM's /voice-ref endpoint) that
+        # forwards the synthesis body — speaker_ref_b64 included —
+        # unchanged, while the shared OPENAI_BASE_URL route rebuilds
+        # requests and drops the field. STT and LLM keep the shared URL.
+        base_url = settings.openai_base_url
+        if stage == "tts" and settings.tts_base_url:
+            base_url = settings.tts_base_url
+        kwargs["base_url"] = _maybe_realtime_url(params.get("base_url"), base_url)
 
     settings_cls = getattr(service_cls, "Settings", None)
     setting_fields = _settings_fields(settings_cls)

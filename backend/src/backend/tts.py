@@ -11,6 +11,14 @@ the ``speaker_ref_b64`` body field on every request. llama.cpp's
 OpenAI-compatible ``/v1/audio/speech`` endpoint forwards unknown fields to its
 ``/tts`` handler, so the field reaches the model unchanged.
 
+A proxy in front of the TTS engine can break this: LiteLLM's native
+``/v1/audio/speech`` route rebuilds the request and drops the field, so the
+voice would drift between sentences. When the shared backend is such a
+proxy, point the service at a pass-through route that forwards the body
+unchanged — ``TTS_BASE_URL`` (``settings.tts_base_url``), e.g. LiteLLM's
+``/voice-ref`` pass-through endpoint — while STT and LLM keep the shared
+``OPENAI_BASE_URL``.
+
 The reference clip is supplied per session by the caller — from the voice
 catalog (:mod:`backend.voices`, ``assets/voices/``) or ``TTS_VOICE_REF`` —
 and can be any clean speech recording (wav or mp3, 30 s or less) to give the

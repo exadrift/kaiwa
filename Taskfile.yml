@@ -7,3 +7,11 @@ includes:
   frontend:
     taskfile: ./frontend/Taskfile.yml
     dir: frontend
+
+tasks:
+  test:
+    # Runs the backend suite. The frontend has no test suite yet — add
+    # `- task: frontend:test` here once it does.
+    desc: Run the test suites
+    cmds:
+      - task: backend:test

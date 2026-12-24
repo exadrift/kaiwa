@@ -76,6 +76,7 @@ models:
 
 ```ini
 OPENAI_BASE_URL=http://localhost:8000/v1
+# TTS_BASE_URL=https://litellm.example/voice-ref/v1 # TTS-stage override: pass-through route when behind LiteLLM (see "Voices")
 # TTS_VOICE_REF=/path/to/voice.wav # fallback clip when no voice is selected
 # CONTEXT_WINDOW_TOKENS=65536      # context window for auto-summarization (default: detected)
 # PARENTHESES_REMOVAL=before       # furigana handling for TTS: before | in
@@ -181,6 +182,17 @@ picked, and each session synthesizes with that clip for its whole lifetime.
 To add a voice, drop a clean speech recording (30 s or less) into
 `assets/voices/`; no code change required. `TTS_VOICE_REF` overrides the
 fallback used when a client selects no voice.
+
+Behind LiteLLM, synthesis must go through a pass-through route: LiteLLM's
+native `/v1/audio/speech` endpoint rebuilds the request and drops the
+`speaker_ref_b64` field the `openai_voice_ref` module attaches, so the voice
+would drift between sentences. The LiteLLM config forwards a path prefix to
+the TTS engine unchanged (a `pass_through_endpoints` entry with
+`path: /voice-ref` and `include_subpath: true`); point the TTS stage at it
+with `TTS_BASE_URL` — the prefix plus `/v1`, e.g.
+`https://litellm.kube.local.lan/voice-ref/v1`. STT and LLM keep the shared
+`OPENAI_BASE_URL`, the readiness TTS probe follows the same route, and
+direct (llama-swap) setups need no override.
 
 ### Languages
 
